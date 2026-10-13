@@ -1,0 +1,15 @@
+# Generated build files and downloaded dependencies
+/build/
+/managed_components/
+
+# Original firmware backups
+/backups/
+
+# Previous configuration saved by menuconfig
+/sdkconfig.old
+
+# Local files
+.DS_Store
+*.log
+.env
+.env.*

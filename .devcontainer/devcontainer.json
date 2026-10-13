@@ -1,0 +1,9 @@
+{
+    "name": "Elektor Robot",
+    "image": "espressif/idf:v5.5.1",
+    "overrideCommand": true,
+    "runArgs": [
+        "--device=/dev/ttyUSB0:/dev/ttyUSB0"
+    ],
+    "postCreateCommand": "grep -qxF 'source /opt/esp/idf/export.sh' /root/.bashrc || echo 'source /opt/esp/idf/export.sh' >> /root/.bashrc"
+}
