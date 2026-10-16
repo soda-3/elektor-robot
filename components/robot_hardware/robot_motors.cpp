@@ -1,42 +1,152 @@
 #include "robot_motors.hpp"
 #include "robot_board.hpp"
 #include "driver/gpio.h"
+#include "driver/ledc.h"
+#include "esp_log.h"
+#include "esp_rom_sys.h"
+#include <cmath>
+#include <cstdint>
 
 namespace robot_hardware
 {
+    namespace
+    {
+        constexpr char tag[] = "robot_motors";
+        constexpr ledc_mode_t mode = LEDC_LOW_SPEED_MODE;
+        constexpr ledc_timer_t timer = LEDC_TIMER_0;
+        constexpr uint32_t maximum_duty = 1023;
+
+        struct Motor
+        {
+            int enable_pin;
+            int input_1_pin;
+            int input_2_pin;
+            ledc_channel_t channel;
+        };
+        // Verified on this robot: A is the right wheel, B is the left wheel.
+        // Positive duty turns A backward and B forward (opposite mounting).
+        constexpr Motor motors[] = {
+            {robot_board::motor_a_enable_pin, robot_board::motor_a_input_1_pin,
+             robot_board::motor_a_input_2_pin, LEDC_CHANNEL_0},
+            {robot_board::motor_b_enable_pin, robot_board::motor_b_input_1_pin,
+             robot_board::motor_b_input_2_pin, LEDC_CHANNEL_1}
+        };
+        bool pwm_configured[2] = {};
+        bool init_attempted = false;
+        bool ready = false;
+
+        esp_err_t disable_outputs()
+        {
+            esp_err_t first_error = ESP_OK;
+            for (unsigned i = 0; i < 2; ++i)
+            {
+                esp_err_t result = pwm_configured[i]
+                    ? ledc_stop(mode, motors[i].channel, 0)
+                    : gpio_set_level(static_cast<gpio_num_t>(motors[i].enable_pin), 0);
+                // Always attempt both motors, even when the first call fails.
+                if (first_error == ESP_OK) first_error = result;
+            }
+            return first_error;
+        }
+
+        esp_err_t fail(esp_err_t error)
+        {
+            ready = false;
+            esp_err_t stop_result = disable_outputs();
+            ESP_LOGE(tag, "Motor control failed (%s); reset required", esp_err_to_name(error));
+            if (stop_result != ESP_OK)
+                ESP_LOGE(tag, "Output disable also failed (%s)", esp_err_to_name(stop_result));
+            return error;
+        }
+    }
+
     esp_err_t init_motors()
     {
-        esp_err_t result = gpio_set_level(
-            static_cast<gpio_num_t>(robot_board::motor_a_enable_pin),
-            0
-        );
-
-        if (result != ESP_OK)
-        {
-            return result;
-        }
-
-        result = gpio_set_level(
-            static_cast<gpio_num_t>(robot_board::motor_b_enable_pin),
-            0
-        );
-
-        if (result != ESP_OK)
-        {
-            return result;
-        }
-
+        // Reserve LEDC timer 0 and channels 0/1. Call motor functions from one task.
+        // One setup attempt per boot; partial setup or a driver fault requires reset.
+        if (init_attempted) return ESP_ERR_INVALID_STATE;
+        init_attempted = true;
         gpio_config_t config = {};
-
-        config.pin_bit_mask =
-            (1ULL << robot_board::motor_a_enable_pin) |
-            (1ULL << robot_board::motor_b_enable_pin);
-
         config.mode = GPIO_MODE_OUTPUT;
-        config.pull_up_en = GPIO_PULLUP_DISABLE;
-        config.pull_down_en = GPIO_PULLDOWN_DISABLE;
-        config.intr_type = GPIO_INTR_DISABLE;
+        for (const Motor& motor : motors)
+        {
+            const int pins[] = {motor.enable_pin, motor.input_1_pin, motor.input_2_pin};
+            for (int pin : pins)
+            {
+                esp_err_t result = gpio_set_level(static_cast<gpio_num_t>(pin), 0);
+                if (result != ESP_OK) return fail(result);
+                config.pin_bit_mask |= 1ULL << pin;
+            }
+        }
+        esp_err_t result = gpio_config(&config);
+        if (result != ESP_OK) return fail(result);
 
-        return gpio_config(&config);
+        ledc_timer_config_t timer_config = {};
+        timer_config.speed_mode = mode;
+        timer_config.timer_num = timer;
+        timer_config.duty_resolution = LEDC_TIMER_10_BIT;
+        timer_config.freq_hz = 20000;
+        timer_config.clk_cfg = LEDC_AUTO_CLK;
+        result = ledc_timer_config(&timer_config);
+        if (result != ESP_OK) return fail(result);
+
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            ledc_channel_config_t channel = {};
+            channel.gpio_num = motors[i].enable_pin;
+            channel.speed_mode = mode;
+            channel.channel = motors[i].channel;
+            channel.intr_type = LEDC_INTR_DISABLE;
+            channel.timer_sel = timer;
+            channel.duty = 0;
+            channel.hpoint = 0;
+            result = ledc_channel_config(&channel);
+            if (result != ESP_OK) return fail(result);
+            pwm_configured[i] = true;
+        }
+        result = disable_outputs();
+        if (result != ESP_OK) return fail(result);
+        ready = true;
+        return ESP_OK;
+    }
+
+    esp_err_t stop_motors()
+    {
+        if (!init_attempted) return ESP_ERR_INVALID_STATE;
+        esp_err_t result = disable_outputs();
+        if (result != ESP_OK) return fail(result);
+        return ESP_OK;
+    }
+
+    esp_err_t set_motor_duty(float motor_a, float motor_b)
+    {
+        if (!ready) return ESP_ERR_INVALID_STATE;
+        const float commands[] = {motor_a, motor_b};
+        for (float command : commands)
+            if (!std::isfinite(command) || command < -1.0f || command > 1.0f)
+                return fail(ESP_ERR_INVALID_ARG);
+
+        // Disable both bridges before changing direction inputs.
+        esp_err_t result = disable_outputs();
+        if (result != ESP_OK) return fail(result);
+        esp_rom_delay_us(10);
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            result = gpio_set_level(static_cast<gpio_num_t>(motors[i].input_1_pin), commands[i] > 0.0f);
+            if (result != ESP_OK) return fail(result);
+            result = gpio_set_level(static_cast<gpio_num_t>(motors[i].input_2_pin), commands[i] < 0.0f);
+            if (result != ESP_OK) return fail(result);
+        }
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            // A zero command leaves this motor disabled; stop means coasting.
+            if (commands[i] == 0.0f) continue;
+            uint32_t duty = static_cast<uint32_t>(std::lround(std::fabs(commands[i]) * maximum_duty));
+            result = ledc_set_duty(mode, motors[i].channel, duty);
+            if (result != ESP_OK) return fail(result);
+            result = ledc_update_duty(mode, motors[i].channel);
+            if (result != ESP_OK) return fail(result);
+        }
+        return ESP_OK;
     }
 }
