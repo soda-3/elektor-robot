@@ -281,6 +281,8 @@ namespace robot_app
     void start()
     {
         constexpr float minimum_drive_voltage = 10.5f;
+        constexpr bool enable_speed_feedback = true;
+        constexpr int64_t test_duration_us = 60000000;
 
         esp_err_t result = robot_hardware::init_motors();
         if (result != ESP_OK)
@@ -432,7 +434,8 @@ namespace robot_app
             return;
         }
         ESP_LOGI("robot_app", "Gyroscope calibration: PASS");
-        ESP_LOGI("robot_app", "SUPPORTED TEST: A arms, T starts sixty seconds with speed feedback, S stops");
+        ESP_LOGI("robot_app", "FILTERED SPEED TEST: target 0 RPM; A arms, T starts sixty seconds, S stops");
+        ESP_LOGI("robot_app", "No movement commands; filtered speed correction limited to +/-0.5 degrees and 0.25 degrees/s");
         ESP_LOGI("robot_app", "Rolling trace retains the last 512 samples; CSV prints after motor stop; reset for another run");
 
         robot_control::TiltEstimator tilt;
@@ -594,7 +597,7 @@ namespace robot_app
                     end_run("wheel speed calculation failed");
                     return;
                 }
-                if (test_active)
+                if (test_active && enable_speed_feedback)
                 {
                     const auto& speed = wheel_speed.speeds();
                     float average_rpm = 0.5f * speed.right_rpm + 0.5f * speed.left_rpm;
@@ -608,7 +611,7 @@ namespace robot_app
                 next_encoder_sample_us = encoder_sample_us + 50000;
             }
 
-            if (!test_active) speed_control.reset();
+            if (!test_active || !enable_speed_feedback) speed_control.reset();
             sample.target_tilt_deg = speed_control.target_tilt_deg();
             if (!balance.update(sample.tilt_deg, sample.rate_deg_s,
                                 sample.target_tilt_deg))
@@ -709,9 +712,9 @@ namespace robot_app
                     }
                     previous_encoder_sample_us = esp_timer_get_time();
                     next_encoder_sample_us = previous_encoder_sample_us + 50000;
-                    ESP_LOGI("robot_app", "Starting sixty-second speed-feedback test; routine logs paused; S stops");
+                    ESP_LOGI("robot_app", "Starting sixty-second filtered-speed test; target 0 RPM; routine logs paused; S stops");
                     trace_start_us = esp_timer_get_time();
-                    test_end_us = trace_start_us + 60000000;
+                    test_end_us = trace_start_us + test_duration_us;
                     next_trace_us = trace_start_us;
                     maximum_loop_dt_ms = 0.0f;
                     trace_count = 0;

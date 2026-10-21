@@ -19,5 +19,7 @@ namespace robot_control
     private:
         float integral_ = 0.0f;
         float target_tilt_deg_ = 0.0f;
+        float filtered_speed_rpm_ = 0.0f;
+        bool speed_initialized_ = false;
     };
 }
