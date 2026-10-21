@@ -85,7 +85,7 @@ namespace robot_hardware
         timer_config.speed_mode = mode;
         timer_config.timer_num = timer;
         timer_config.duty_resolution = LEDC_TIMER_10_BIT;
-        timer_config.freq_hz = 20000;
+        timer_config.freq_hz = 1000;
         timer_config.clk_cfg = LEDC_AUTO_CLK;
         result = ledc_timer_config(&timer_config);
         if (result != ESP_OK) return fail(result);
