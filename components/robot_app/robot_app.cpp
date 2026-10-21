@@ -1,6 +1,7 @@
 #include "robot_app.hpp"
 #include "robot_tilt.hpp"
 #include "robot_wheel_speed.hpp"
+#include "robot_speed_control.hpp"
 #include "esp_timer.h"
 #include <cstdint>
 #include "robot_i2c.hpp"
@@ -36,6 +37,7 @@ namespace robot_app
             float accel_deg = 0.0f;
             float rate_deg_s = 0.0f;
             float pd_command = 0.0f;
+            float target_tilt_deg = 0.0f;
             float pwm_percent = 0.0f;
             float voltage = 0.0f;
             float right_rpm = 0.0f;
@@ -55,18 +57,18 @@ namespace robot_app
 
         void dump_trace()
         {
-            std::printf("TRACE_HEADER,t_ms,dt_ms,tilt_deg,accel_deg,rate_deg_s,pd,last_pwm_pct,supply_v,right_rpm,left_rpm,speed_age_ms,right_count,left_count,valid,ax,az\n");
+            std::printf("TRACE_HEADER,t_ms,dt_ms,tilt_deg,accel_deg,rate_deg_s,pd,last_pwm_pct,supply_v,right_rpm,left_rpm,speed_age_ms,right_count,left_count,valid,ax,az,target_tilt_deg\n");
             for (std::size_t i = 0; i < trace_count; ++i)
             {
                 std::size_t oldest = trace_count == trace_capacity ? trace_next : 0;
                 const TraceSample& s = trace_samples[(oldest + i) % trace_capacity];
-                std::printf("TRACE,%.3f,%.3f,%+.3f,%+.3f,%+.3f,%+.4f,%+.2f,%.3f,%+.2f,%+.2f,%.3f,%d,%d,%d,%+.3f,%+.3f\n",
+                std::printf("TRACE,%.3f,%.3f,%+.3f,%+.3f,%+.3f,%+.4f,%+.2f,%.3f,%+.2f,%+.2f,%.3f,%d,%d,%d,%+.3f,%+.3f,%+.3f\n",
                             static_cast<double>(s.time_us) / 1000.0,
                             s.dt_ms, s.tilt_deg, s.accel_deg, s.rate_deg_s,
                             s.pd_command, s.pwm_percent, s.voltage,
                             s.right_rpm, s.left_rpm, s.speed_age_ms,
                             s.right_count, s.left_count, s.valid,
-                            s.accel_x, s.accel_z);
+                            s.accel_x, s.accel_z, s.target_tilt_deg);
                 if ((i + 1) % 16 == 0) vTaskDelay(1);
             }
         }
@@ -430,12 +432,13 @@ namespace robot_app
             return;
         }
         ESP_LOGI("robot_app", "Gyroscope calibration: PASS");
-        ESP_LOGI("robot_app", "SUPPORTED TEST: A arms, T starts sixty seconds, S stops");
+        ESP_LOGI("robot_app", "SUPPORTED TEST: A arms, T starts sixty seconds with speed feedback, S stops");
         ESP_LOGI("robot_app", "Rolling trace retains the last 512 samples; CSV prints after motor stop; reset for another run");
 
         robot_control::TiltEstimator tilt;
         robot_control::WheelSpeedEstimator wheel_speed;
         robot_control::BalanceController balance;
+        robot_control::SpeedController speed_control;
         robot_control::BalanceSafety safety;
         NonblockingInput input;
         if (!input.init())
@@ -515,6 +518,7 @@ namespace robot_app
             // Final row contains the last issued PWM; the STOP event follows it.
             if (trace_start_us != 0) record_sample();
             applied_forward_duty = 0.0f;
+            speed_control.reset();
             ESP_LOGI("robot_app", "Motors disabled; stop reason: %s; error: %s",
                      reason, esp_err_to_name(error));
             ESP_LOGI("robot_app", "Stop snapshot: tilt=%+.3f deg, rate=%+.3f deg/s, supply=%.3f V, dt=%.3f ms, ax=%+.3f, az=%+.3f, valid=%d",
@@ -574,7 +578,40 @@ namespace robot_app
             }
             sample.tilt_deg = tilt.angle_deg();
             sample.accel_deg = tilt.accel_angle_deg();
-            if (!balance.update(sample.tilt_deg, sample.rate_deg_s))
+            if (now_us >= next_encoder_sample_us)
+            {
+                result = robot_hardware::read_encoder_counts(counts);
+                if (result != ESP_OK)
+                {
+                    end_run("encoder read failed", result);
+                    return;
+                }
+                int64_t encoder_sample_us = esp_timer_get_time();
+                float encoder_elapsed_seconds = previous_encoder_sample_us == 0 ? 0.05f
+                    : static_cast<float>(encoder_sample_us - previous_encoder_sample_us) / 1000000.0f;
+                if (!wheel_speed.update(counts.motor_a, counts.motor_b, encoder_elapsed_seconds))
+                {
+                    end_run("wheel speed calculation failed");
+                    return;
+                }
+                if (test_active)
+                {
+                    const auto& speed = wheel_speed.speeds();
+                    float average_rpm = 0.5f * speed.right_rpm + 0.5f * speed.left_rpm;
+                    if (!speed_control.update(average_rpm, encoder_elapsed_seconds))
+                    {
+                        end_run("speed controller rejected its inputs");
+                        return;
+                    }
+                }
+                previous_encoder_sample_us = encoder_sample_us;
+                next_encoder_sample_us = encoder_sample_us + 50000;
+            }
+
+            if (!test_active) speed_control.reset();
+            sample.target_tilt_deg = speed_control.target_tilt_deg();
+            if (!balance.update(sample.tilt_deg, sample.rate_deg_s,
+                                sample.target_tilt_deg))
             {
                 end_run("PD calculation rejected its inputs");
                 return;
@@ -661,7 +698,18 @@ namespace robot_app
                         return;
                     }
                     counts = test_start_counts;
-                    ESP_LOGI("robot_app", "Starting sixty-second supported test; routine logs paused; S stops");
+                    speed_control.reset();
+                    sample.target_tilt_deg = 0.0f;
+                    // Start speed measurement from the current counts, excluding handling before T.
+                    wheel_speed = robot_control::WheelSpeedEstimator{};
+                    if (!wheel_speed.update(counts.motor_a, counts.motor_b, 0.05f))
+                    {
+                        end_run("initial wheel speed setup failed");
+                        return;
+                    }
+                    previous_encoder_sample_us = esp_timer_get_time();
+                    next_encoder_sample_us = previous_encoder_sample_us + 50000;
+                    ESP_LOGI("robot_app", "Starting sixty-second speed-feedback test; routine logs paused; S stops");
                     trace_start_us = esp_timer_get_time();
                     test_end_us = trace_start_us + 60000000;
                     next_trace_us = trace_start_us;
@@ -695,26 +743,6 @@ namespace robot_app
                 }
             }
 
-            if (now_us >= next_encoder_sample_us)
-            {
-                result = robot_hardware::read_encoder_counts(counts);
-                if (result != ESP_OK)
-                {
-                    end_run("encoder read failed", result);
-                    return;
-                }
-                int64_t encoder_sample_us = esp_timer_get_time();
-                float encoder_elapsed_seconds = previous_encoder_sample_us == 0 ? 0.05f
-                    : static_cast<float>(encoder_sample_us - previous_encoder_sample_us) / 1000000.0f;
-                if (!wheel_speed.update(counts.motor_a, counts.motor_b, encoder_elapsed_seconds))
-                {
-                    end_run("wheel speed calculation failed");
-                    return;
-                }
-                previous_encoder_sample_us = encoder_sample_us;
-                next_encoder_sample_us = encoder_sample_us + 50000;
-            }
-
             if (test_active && esp_timer_get_time() >= next_trace_us)
             {
                 record_sample();
@@ -722,8 +750,8 @@ namespace robot_app
             }
             if (!test_active && now_us >= next_log_us)
             {
-                ESP_LOGI("robot_app", "Tilt: %+.2f deg; supply %.2f V; motor test OFF",
-                         sample.tilt_deg, supply_voltage);
+                ESP_LOGI("robot_app", "Tilt: %+.2f deg; target: %+.2f deg; supply %.2f V; motor test OFF",
+                         sample.tilt_deg, sample.target_tilt_deg, supply_voltage);
                 next_log_us = now_us + 500000;
             }
             vTaskDelayUntil(&next_wake, period);
