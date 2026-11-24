@@ -1,30 +1,21 @@
 #pragma once
 
 #include "esp_err.h"
+#include <array>
+#include <cstdint>
 
 namespace robot_hardware
 {
-    struct ImuReadings
-    {
-        float accel_x_m_s2 = 0.0f;
-        float accel_y_m_s2 = 0.0f;
-        float accel_z_m_s2 = 0.0f;
-        float gyro_x_deg_s = 0.0f;
-        float gyro_y_deg_s = 0.0f;
-        float gyro_z_deg_s = 0.0f;
-    };
-
-    struct AccelCalibrationSamples
-    {
-        ImuReadings x_up, x_down, y_up, y_down, z_up, z_down;
-    };
+    using ImuOffsets = std::array<int16_t, 6>;
 
     esp_err_t init_imu();
-    esp_err_t calibrate_gyro();
-    esp_err_t read_imu(ImuReadings& readings);
-    // Physical units, without saved accelerometer or gyroscope corrections.
-    esp_err_t read_uncalibrated_imu(ImuReadings& readings);
-    bool has_accel_calibration();
-    esp_err_t capture_accel_pose(ImuReadings& average);
-    esp_err_t calibrate_accel(const AccelCalibrationSamples& samples);
+    bool has_imu_offset_calibration();
+    esp_err_t calibrate_imu_offsets();
+    esp_err_t save_imu_offsets(const ImuOffsets& offsets);
+    esp_err_t start_imu_dmp();
+    bool imu_dmp_interrupt_pending();
+    esp_err_t reset_imu_dmp_fifo();
+    // Reads the oldest complete packet. NOT_FOUND means empty and INVALID_SIZE means overflow.
+    // The pitch coordinate uses Elektor's 180-degree upright reference.
+    esp_err_t read_imu_dmp_pitch(double& pitch_deg, bool& more_packets);
 }

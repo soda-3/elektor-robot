@@ -1,41 +1,225 @@
 #include "robot_imu.hpp"
 #include "robot_i2c.hpp"
+#include "robot_board.hpp"
+#include "driver/gpio.h"
 #include "driver/i2c_master.h"
 #include "esp_check.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace robot_hardware
 {
     namespace
     {
+        // Firmware uploaded to the MPU6050 at startup.
+        constexpr uint8_t mpu6050_dmp_firmware[] = {
+            0xFB, 0x00, 0x00, 0x3E, 0x00, 0x0B, 0x00, 0x36, 0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x00,
+            0x00, 0x65, 0x00, 0x54, 0xFF, 0xEF, 0x00, 0x00, 0xFA, 0x80, 0x00, 0x0B, 0x12, 0x82, 0x00, 0x01,
+            0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x28, 0x00, 0x00, 0xFF, 0xFF, 0x45, 0x81, 0xFF, 0xFF, 0xFA, 0x72, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x03, 0xE8, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x7F, 0xFF, 0xFF, 0xFE, 0x80, 0x01,
+            0x00, 0x1B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x40, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x02, 0xCB, 0x47, 0xA2, 0x20, 0x00, 0x00, 0x00,
+            0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x60, 0x00, 0x00, 0x00,
+            0x41, 0xFF, 0x00, 0x00, 0x00, 0x00, 0x0B, 0x2A, 0x00, 0x00, 0x16, 0x55, 0x00, 0x00, 0x21, 0x82,
+            0xFD, 0x87, 0x26, 0x50, 0xFD, 0x80, 0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00, 0x05, 0x80, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00,
+            0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x6F, 0x00, 0x02, 0x65, 0x32, 0x00, 0x00, 0x5E, 0xC0,
+            0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xFB, 0x8C, 0x6F, 0x5D, 0xFD, 0x5D, 0x08, 0xD9, 0x00, 0x7C, 0x73, 0x3B, 0x00, 0x6C, 0x12, 0xCC,
+            0x32, 0x00, 0x13, 0x9D, 0x32, 0x00, 0xD0, 0xD6, 0x32, 0x00, 0x08, 0x00, 0x40, 0x00, 0x01, 0xF4,
+            0xFF, 0xE6, 0x80, 0x79, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xD0, 0xD6, 0x00, 0x00, 0x27, 0x10,
+            0xFB, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0xFA, 0x36, 0xFF, 0xBC, 0x30, 0x8E, 0x00, 0x05, 0xFB, 0xF0, 0xFF, 0xD9, 0x5B, 0xC8,
+            0xFF, 0xD0, 0x9A, 0xBE, 0x00, 0x00, 0x10, 0xA9, 0xFF, 0xF4, 0x1E, 0xB2, 0x00, 0xCE, 0xBB, 0xF7,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x02, 0x00, 0x02, 0x02, 0x00, 0x00, 0x0C,
+            0xFF, 0xC2, 0x80, 0x00, 0x00, 0x01, 0x80, 0x00, 0x00, 0xCF, 0x80, 0x00, 0x40, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x00, 0x14,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x09, 0x23, 0xA1, 0x35, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x03, 0x3F, 0x68, 0xB6, 0x79, 0x35, 0x28, 0xBC, 0xC6, 0x7E, 0xD1, 0x6C,
+            0x80, 0x00, 0xFF, 0xFF, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0xB2, 0x6A, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3F, 0xF0, 0x00, 0x00, 0x00, 0x30,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00,
+            0x00, 0x00, 0x25, 0x4D, 0x00, 0x2F, 0x70, 0x6D, 0x00, 0x00, 0x05, 0xAE, 0x00, 0x0C, 0x02, 0xD0,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x00, 0x54, 0xFF, 0xEF, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x44, 0x00, 0x01, 0x00, 0x05, 0x8B, 0xC1, 0x00, 0x00, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x00, 0x00, 0x00, 0x54, 0x00, 0x00, 0xFF, 0xEF, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x1B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x1B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xD8, 0xDC, 0xBA, 0xA2, 0xF1, 0xDE, 0xB2, 0xB8, 0xB4, 0xA8, 0x81, 0x91, 0xF7, 0x4A, 0x90, 0x7F,
+            0x91, 0x6A, 0xF3, 0xF9, 0xDB, 0xA8, 0xF9, 0xB0, 0xBA, 0xA0, 0x80, 0xF2, 0xCE, 0x81, 0xF3, 0xC2,
+            0xF1, 0xC1, 0xF2, 0xC3, 0xF3, 0xCC, 0xA2, 0xB2, 0x80, 0xF1, 0xC6, 0xD8, 0x80, 0xBA, 0xA7, 0xDF,
+            0xDF, 0xDF, 0xF2, 0xA7, 0xC3, 0xCB, 0xC5, 0xB6, 0xF0, 0x87, 0xA2, 0x94, 0x24, 0x48, 0x70, 0x3C,
+            0x95, 0x40, 0x68, 0x34, 0x58, 0x9B, 0x78, 0xA2, 0xF1, 0x83, 0x92, 0x2D, 0x55, 0x7D, 0xD8, 0xB1,
+            0xB4, 0xB8, 0xA1, 0xD0, 0x91, 0x80, 0xF2, 0x70, 0xF3, 0x70, 0xF2, 0x7C, 0x80, 0xA8, 0xF1, 0x01,
+            0xB0, 0x98, 0x87, 0xD9, 0x43, 0xD8, 0x86, 0xC9, 0x88, 0xBA, 0xA1, 0xF2, 0x0E, 0xB8, 0x97, 0x80,
+            0xF1, 0xA9, 0xDF, 0xDF, 0xDF, 0xAA, 0xDF, 0xDF, 0xDF, 0xF2, 0xAA, 0x4C, 0xCD, 0x6C, 0xA9, 0x0C,
+            0xC9, 0x2C, 0x97, 0x97, 0x97, 0x97, 0xF1, 0xA9, 0x89, 0x26, 0x46, 0x66, 0xB0, 0xB4, 0xBA, 0x80,
+            0xAC, 0xDE, 0xF2, 0xCA, 0xF1, 0xB2, 0x8C, 0x02, 0xA9, 0xB6, 0x98, 0x00, 0x89, 0x0E, 0x16, 0x1E,
+            0xB8, 0xA9, 0xB4, 0x99, 0x2C, 0x54, 0x7C, 0xB0, 0x8A, 0xA8, 0x96, 0x36, 0x56, 0x76, 0xF1, 0xB9,
+            0xAF, 0xB4, 0xB0, 0x83, 0xC0, 0xB8, 0xA8, 0x97, 0x11, 0xB1, 0x8F, 0x98, 0xB9, 0xAF, 0xF0, 0x24,
+            0x08, 0x44, 0x10, 0x64, 0x18, 0xF1, 0xA3, 0x29, 0x55, 0x7D, 0xAF, 0x83, 0xB5, 0x93, 0xAF, 0xF0,
+            0x00, 0x28, 0x50, 0xF1, 0xA3, 0x86, 0x9F, 0x61, 0xA6, 0xDA, 0xDE, 0xDF, 0xD9, 0xFA, 0xA3, 0x86,
+            0x96, 0xDB, 0x31, 0xA6, 0xD9, 0xF8, 0xDF, 0xBA, 0xA6, 0x8F, 0xC2, 0xC5, 0xC7, 0xB2, 0x8C, 0xC1,
+            0xB8, 0xA2, 0xDF, 0xDF, 0xDF, 0xA3, 0xDF, 0xDF, 0xDF, 0xD8, 0xD8, 0xF1, 0xB8, 0xA8, 0xB2, 0x86,
+            0xB4, 0x98, 0x0D, 0x35, 0x5D, 0xB8, 0xAA, 0x98, 0xB0, 0x87, 0x2D, 0x35, 0x3D, 0xB2, 0xB6, 0xBA,
+            0xAF, 0x8C, 0x96, 0x19, 0x8F, 0x9F, 0xA7, 0x0E, 0x16, 0x1E, 0xB4, 0x9A, 0xB8, 0xAA, 0x87, 0x2C,
+            0x54, 0x7C, 0xB9, 0xA3, 0xDE, 0xDF, 0xDF, 0xA3, 0xB1, 0x80, 0xF2, 0xC4, 0xCD, 0xC9, 0xF1, 0xB8,
+            0xA9, 0xB4, 0x99, 0x83, 0x0D, 0x35, 0x5D, 0x89, 0xB9, 0xA3, 0x2D, 0x55, 0x7D, 0xB5, 0x93, 0xA3,
+            0x0E, 0x16, 0x1E, 0xA9, 0x2C, 0x54, 0x7C, 0xB8, 0xB4, 0xB0, 0xF1, 0x97, 0x83, 0xA8, 0x11, 0x84,
+            0xA5, 0x09, 0x98, 0xA3, 0x83, 0xF0, 0xDA, 0x24, 0x08, 0x44, 0x10, 0x64, 0x18, 0xD8, 0xF1, 0xA5,
+            0x29, 0x55, 0x7D, 0xA5, 0x85, 0x95, 0x02, 0x1A, 0x2E, 0x3A, 0x56, 0x5A, 0x40, 0x48, 0xF9, 0xF3,
+            0xA3, 0xD9, 0xF8, 0xF0, 0x98, 0x83, 0x24, 0x08, 0x44, 0x10, 0x64, 0x18, 0x97, 0x82, 0xA8, 0xF1,
+            0x11, 0xF0, 0x98, 0xA2, 0x24, 0x08, 0x44, 0x10, 0x64, 0x18, 0xDA, 0xF3, 0xDE, 0xD8, 0x83, 0xA5,
+            0x94, 0x01, 0xD9, 0xA3, 0x02, 0xF1, 0xA2, 0xC3, 0xC5, 0xC7, 0xD8, 0xF1, 0x84, 0x92, 0xA2, 0x4D,
+            0xDA, 0x2A, 0xD8, 0x48, 0x69, 0xD9, 0x2A, 0xD8, 0x68, 0x55, 0xDA, 0x32, 0xD8, 0x50, 0x71, 0xD9,
+            0x32, 0xD8, 0x70, 0x5D, 0xDA, 0x3A, 0xD8, 0x58, 0x79, 0xD9, 0x3A, 0xD8, 0x78, 0x93, 0xA3, 0x4D,
+            0xDA, 0x2A, 0xD8, 0x48, 0x69, 0xD9, 0x2A, 0xD8, 0x68, 0x55, 0xDA, 0x32, 0xD8, 0x50, 0x71, 0xD9,
+            0x32, 0xD8, 0x70, 0x5D, 0xDA, 0x3A, 0xD8, 0x58, 0x79, 0xD9, 0x3A, 0xD8, 0x78, 0xA8, 0x8A, 0x9A,
+            0xF0, 0x28, 0x50, 0x78, 0x9E, 0xF3, 0x88, 0x18, 0xF1, 0x9F, 0x1D, 0x98, 0xA8, 0xD9, 0x08, 0xD8,
+            0xC8, 0x9F, 0x12, 0x9E, 0xF3, 0x15, 0xA8, 0xDA, 0x12, 0x10, 0xD8, 0xF1, 0xAF, 0xC8, 0x97, 0x87,
+            0x34, 0xB5, 0xB9, 0x94, 0xA4, 0x21, 0xF3, 0xD9, 0x22, 0xD8, 0xF2, 0x2D, 0xF3, 0xD9, 0x2A, 0xD8,
+            0xF2, 0x35, 0xF3, 0xD9, 0x32, 0xD8, 0x81, 0xA4, 0x60, 0x60, 0x61, 0xD9, 0x61, 0xD8, 0x6C, 0x68,
+            0x69, 0xD9, 0x69, 0xD8, 0x74, 0x70, 0x71, 0xD9, 0x71, 0xD8, 0xB1, 0xA3, 0x84, 0x19, 0x3D, 0x5D,
+            0xA3, 0x83, 0x1A, 0x3E, 0x5E, 0x93, 0x10, 0x30, 0x81, 0x10, 0x11, 0xB8, 0xB0, 0xAF, 0x8F, 0x94,
+            0xF2, 0xDA, 0x3E, 0xD8, 0xB4, 0x9A, 0xA8, 0x87, 0x29, 0xDA, 0xF8, 0xD8, 0x87, 0x9A, 0x35, 0xDA,
+            0xF8, 0xD8, 0x87, 0x9A, 0x3D, 0xDA, 0xF8, 0xD8, 0xB1, 0xB9, 0xA4, 0x98, 0x85, 0x02, 0x2E, 0x56,
+            0xA5, 0x81, 0x00, 0x0C, 0x14, 0xA3, 0x97, 0xB0, 0x8A, 0xF1, 0x2D, 0xD9, 0x28, 0xD8, 0x4D, 0xD9,
+            0x48, 0xD8, 0x6D, 0xD9, 0x68, 0xD8, 0xB1, 0x84, 0x0D, 0xDA, 0x0E, 0xD8, 0xA3, 0x29, 0x83, 0xDA,
+            0x2C, 0x0E, 0xD8, 0xA3, 0x84, 0x49, 0x83, 0xDA, 0x2C, 0x4C, 0x0E, 0xD8, 0xB8, 0xB0, 0xA8, 0x8A,
+            0x9A, 0xF5, 0x20, 0xAA, 0xDA, 0xDF, 0xD8, 0xA8, 0x40, 0xAA, 0xD0, 0xDA, 0xDE, 0xD8, 0xA8, 0x60,
+            0xAA, 0xDA, 0xD0, 0xDF, 0xD8, 0xF1, 0x97, 0x86, 0xA8, 0x31, 0x9B, 0x06, 0x99, 0x07, 0xAB, 0x97,
+            0x28, 0x88, 0x9B, 0xF0, 0x0C, 0x20, 0x14, 0x40, 0xB8, 0xB0, 0xB4, 0xA8, 0x8C, 0x9C, 0xF0, 0x04,
+            0x28, 0x51, 0x79, 0x1D, 0x30, 0x14, 0x38, 0xB2, 0x82, 0xAB, 0xD0, 0x98, 0x2C, 0x50, 0x50, 0x78,
+            0x78, 0x9B, 0xF1, 0x1A, 0xB0, 0xF0, 0x8A, 0x9C, 0xA8, 0x29, 0x51, 0x79, 0x8B, 0x29, 0x51, 0x79,
+            0x8A, 0x24, 0x70, 0x59, 0x8B, 0x20, 0x58, 0x71, 0x8A, 0x44, 0x69, 0x38, 0x8B, 0x39, 0x40, 0x68,
+            0x8A, 0x64, 0x48, 0x31, 0x8B, 0x30, 0x49, 0x60, 0xA5, 0x88, 0x20, 0x09, 0x71, 0x58, 0x44, 0x68,
+            0x11, 0x39, 0x64, 0x49, 0x30, 0x19, 0xF1, 0xAC, 0x00, 0x2C, 0x54, 0x7C, 0xF0, 0x8C, 0xA8, 0x04,
+            0x28, 0x50, 0x78, 0xF1, 0x88, 0x97, 0x26, 0xA8, 0x59, 0x98, 0xAC, 0x8C, 0x02, 0x26, 0x46, 0x66,
+            0xF0, 0x89, 0x9C, 0xA8, 0x29, 0x51, 0x79, 0x24, 0x70, 0x59, 0x44, 0x69, 0x38, 0x64, 0x48, 0x31,
+            0xA9, 0x88, 0x09, 0x20, 0x59, 0x70, 0xAB, 0x11, 0x38, 0x40, 0x69, 0xA8, 0x19, 0x31, 0x48, 0x60,
+            0x8C, 0xA8, 0x3C, 0x41, 0x5C, 0x20, 0x7C, 0x00, 0xF1, 0x87, 0x98, 0x19, 0x86, 0xA8, 0x6E, 0x76,
+            0x7E, 0xA9, 0x99, 0x88, 0x2D, 0x55, 0x7D, 0x9E, 0xB9, 0xA3, 0x8A, 0x22, 0x8A, 0x6E, 0x8A, 0x56,
+            0x8A, 0x5E, 0x9F, 0xB1, 0x83, 0x06, 0x26, 0x46, 0x66, 0x0E, 0x2E, 0x4E, 0x6E, 0x9D, 0xB8, 0xAD,
+            0x00, 0x2C, 0x54, 0x7C, 0xF2, 0xB1, 0x8C, 0xB4, 0x99, 0xB9, 0xA3, 0x2D, 0x55, 0x7D, 0x81, 0x91,
+            0xAC, 0x38, 0xAD, 0x3A, 0xB5, 0x83, 0x91, 0xAC, 0x2D, 0xD9, 0x28, 0xD8, 0x4D, 0xD9, 0x48, 0xD8,
+            0x6D, 0xD9, 0x68, 0xD8, 0x8C, 0x9D, 0xAE, 0x29, 0xD9, 0x04, 0xAE, 0xD8, 0x51, 0xD9, 0x04, 0xAE,
+            0xD8, 0x79, 0xD9, 0x04, 0xD8, 0x81, 0xF3, 0x9D, 0xAD, 0x00, 0x8D, 0xAE, 0x19, 0x81, 0xAD, 0xD9,
+            0x01, 0xD8, 0xF2, 0xAE, 0xDA, 0x26, 0xD8, 0x8E, 0x91, 0x29, 0x83, 0xA7, 0xD9, 0xAD, 0xAD, 0xAD,
+            0xAD, 0xF3, 0x2A, 0xD8, 0xD8, 0xF1, 0xB0, 0xAC, 0x89, 0x91, 0x3E, 0x5E, 0x76, 0xF3, 0xAC, 0x2E,
+            0x2E, 0xF1, 0xB1, 0x8C, 0x5A, 0x9C, 0xAC, 0x2C, 0x28, 0x28, 0x28, 0x9C, 0xAC, 0x30, 0x18, 0xA8,
+            0x98, 0x81, 0x28, 0x34, 0x3C, 0x97, 0x24, 0xA7, 0x28, 0x34, 0x3C, 0x9C, 0x24, 0xF2, 0xB0, 0x89,
+            0xAC, 0x91, 0x2C, 0x4C, 0x6C, 0x8A, 0x9B, 0x2D, 0xD9, 0xD8, 0xD8, 0x51, 0xD9, 0xD8, 0xD8, 0x79,
+            0xD9, 0xD8, 0xD8, 0xF1, 0x9E, 0x88, 0xA3, 0x31, 0xDA, 0xD8, 0xD8, 0x91, 0x2D, 0xD9, 0x28, 0xD8,
+            0x4D, 0xD9, 0x48, 0xD8, 0x6D, 0xD9, 0x68, 0xD8, 0xB1, 0x83, 0x93, 0x35, 0x3D, 0x80, 0x25, 0xDA,
+            0xD8, 0xD8, 0x85, 0x69, 0xDA, 0xD8, 0xD8, 0xB4, 0x93, 0x81, 0xA3, 0x28, 0x34, 0x3C, 0xF3, 0xAB,
+            0x8B, 0xF8, 0xA3, 0x91, 0xB6, 0x09, 0xB4, 0xD9, 0xAB, 0xDE, 0xFA, 0xB0, 0x87, 0x9C, 0xB9, 0xA3,
+            0xDD, 0xF1, 0x20, 0x28, 0x30, 0x38, 0x9A, 0xF1, 0x28, 0x30, 0x38, 0x9D, 0xF1, 0xA3, 0xA3, 0xA3,
+            0xA3, 0xF2, 0xA3, 0xB4, 0x90, 0x80, 0xF2, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3,
+            0xA3, 0xB2, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xA3, 0xB0, 0x87, 0xB5, 0x99, 0xF1, 0x28, 0x30, 0x38,
+            0x98, 0xF1, 0xA3, 0xA3, 0xA3, 0xA3, 0x97, 0xA3, 0xA3, 0xA3, 0xA3, 0xF3, 0x9B, 0xA3, 0x30, 0xDC,
+            0xB9, 0xA7, 0xF1, 0x26, 0x26, 0x26, 0xFE, 0xD8, 0xFF,
+        };
+        static_assert(sizeof(mpu6050_dmp_firmware) == 1929);
+
         constexpr char tag[] = "robot_imu";
-        constexpr float gravity = 9.80665f;
         i2c_master_dev_handle_t imu_handle = nullptr;
         bool ready = false;
-        float gyro_bias[3] = {};
+        bool dmp_ready = false;
+        volatile bool dmp_interrupt = false;
 
-        struct AccelCalibration
+        void signal_dmp_interrupt(void*)
         {
-            float offset[3] = {};
-            float matrix[3][3] = {{1.0f, 0.0f, 0.0f},
-                                  {0.0f, 1.0f, 0.0f},
-                                  {0.0f, 0.0f, 1.0f}};
-        };
-        AccelCalibration accel_calibration;
-        bool accel_calibration_loaded = false;
+            dmp_interrupt = true;
+        }
 
-        esp_err_t write_register(uint8_t address, uint8_t value)
+        esp_err_t init_dmp_interrupt()
+        {
+            gpio_config_t config = {};
+            config.mode = GPIO_MODE_INPUT;
+            config.intr_type = GPIO_INTR_POSEDGE;
+            config.pin_bit_mask = 1ULL << robot_board::imu_interrupt_pin;
+            ESP_RETURN_ON_ERROR(gpio_config(&config), "robot_imu", "DMP interrupt GPIO setup failed");
+            const esp_err_t result = gpio_install_isr_service(0);
+            if (result != ESP_OK && result != ESP_ERR_INVALID_STATE) return result;
+            return gpio_isr_handler_add(static_cast<gpio_num_t>(robot_board::imu_interrupt_pin),
+                                        signal_dmp_interrupt, nullptr);
+        }
+        bool dmp_start_attempted = false;
+        constexpr uint8_t user_control_register = 0x6A;
+        constexpr uint8_t fifo_count_register = 0x72;
+        constexpr uint8_t fifo_data_register = 0x74;
+        constexpr uint8_t fifo_enable = 0x40;
+        constexpr uint8_t dmp_enable = 0x80;
+        constexpr uint8_t fifo_reset = 0x04;
+        constexpr std::size_t packet_size = 42;
+        constexpr std::size_t fifo_capacity = 1024;
+        constexpr int imu_i2c_timeout_ms = 50;
+        esp_err_t write_register(uint8_t address, uint8_t value, int timeout_ms = imu_i2c_timeout_ms)
         {
             const uint8_t message[2] = {address, value};
-            return i2c_master_transmit(imu_handle, message, sizeof(message), 100);
+            return i2c_master_transmit(imu_handle, message, sizeof(message), timeout_ms);
+        }
+
+        esp_err_t read_registers(uint8_t address, uint8_t* data, std::size_t length,
+                                 int timeout_ms = imu_i2c_timeout_ms)
+        {
+            return i2c_master_transmit_receive(imu_handle, &address, 1, data, length, timeout_ms);
+        }
+
+        esp_err_t write_dmp_memory(uint8_t bank, uint8_t address,
+                                   const uint8_t* data, std::size_t length)
+        {
+            constexpr uint8_t bank_register = 0x6D;
+            constexpr uint8_t address_register = 0x6E;
+            constexpr uint8_t memory_register = 0x6F;
+            uint8_t message[17] = {memory_register};
+            uint8_t verify[16] = {};
+
+            while (length > 0)
+            {
+                const auto count = std::min({length, sizeof(verify), std::size_t{256} - address});
+                ESP_RETURN_ON_ERROR(write_register(bank_register, bank), tag, "DMP bank select failed");
+                ESP_RETURN_ON_ERROR(write_register(address_register, address), tag, "DMP address select failed");
+                std::memcpy(message + 1, data, count);
+                ESP_RETURN_ON_ERROR(i2c_master_transmit(imu_handle, message, count + 1, 50),
+                                    tag, "DMP memory write failed");
+                ESP_RETURN_ON_ERROR(write_register(address_register, address), tag, "DMP verify address failed");
+                ESP_RETURN_ON_ERROR(read_registers(memory_register, verify, count),
+                                    tag, "DMP memory readback failed");
+                if (std::memcmp(data, verify, count) != 0) return ESP_ERR_INVALID_RESPONSE;
+
+                address = static_cast<uint8_t>(address + count);
+                if (address == 0) ++bank;
+                data += count;
+                length -= count;
+            }
+            return ESP_OK;
         }
 
         int16_t decode_signed(uint8_t high, uint8_t low)
@@ -44,213 +228,262 @@ namespace robot_hardware
             return static_cast<int16_t>(combined);
         }
 
-        esp_err_t read_raw_imu(ImuReadings& readings)
+        constexpr char offset_key[] = "dmp_offsets_v3";
+        constexpr std::array<int, 6> calibration_target{0, 0, 16384, 0, 0, 0};
+        using Offsets = ImuOffsets;
+        using CalibrationReadings = std::array<int, 6>;
+        Offsets saved_offsets{};
+        bool offsets_loaded = false;
+
+        esp_err_t load_offsets()
         {
-            if (!ready) return ESP_ERR_INVALID_STATE;
-            uint8_t first_register = 0x3B;
-            uint8_t data[14] = {};
-            esp_err_t result = i2c_master_transmit_receive(
-                imu_handle, &first_register, 1, data, sizeof(data), 100);
-            if (result != ESP_OK) return result;
-
-            constexpr float accel_scale = gravity / 16384.0f;
-            constexpr float gyro_scale = 1.0f / 131.0f;
-            readings.accel_x_m_s2 = decode_signed(data[0], data[1]) * accel_scale;
-            readings.accel_y_m_s2 = decode_signed(data[2], data[3]) * accel_scale;
-            readings.accel_z_m_s2 = decode_signed(data[4], data[5]) * accel_scale;
-            // Bytes 6 and 7 contain temperature.
-            readings.gyro_x_deg_s = decode_signed(data[8], data[9]) * gyro_scale;
-            readings.gyro_y_deg_s = decode_signed(data[10], data[11]) * gyro_scale;
-            readings.gyro_z_deg_s = decode_signed(data[12], data[13]) * gyro_scale;
-            return ESP_OK;
-        }
-
-        esp_err_t stationary_average(ImuReadings& average)
-        {
-            if (!ready) return ESP_ERR_INVALID_STATE;
-            constexpr unsigned sample_count = 500;
-            double sums[6] = {};
-            float minimum[6] = {};
-            float maximum[6] = {};
-            TickType_t period = pdMS_TO_TICKS(10);
-            if (period == 0) period = 1;
-            TickType_t next_wake = xTaskGetTickCount();
-
-            for (unsigned sample = 0; sample < sample_count; ++sample)
-            {
-                ImuReadings reading = {};
-                esp_err_t result = read_raw_imu(reading);
-                if (result != ESP_OK) return result;
-                const float values[6] = {
-                    reading.accel_x_m_s2, reading.accel_y_m_s2, reading.accel_z_m_s2,
-                    reading.gyro_x_deg_s, reading.gyro_y_deg_s, reading.gyro_z_deg_s
-                };
-                for (unsigned axis = 0; axis < 6; ++axis)
-                {
-                    sums[axis] += values[axis];
-                    if (sample == 0)
-                    {
-                        minimum[axis] = values[axis];
-                        maximum[axis] = values[axis];
-                    }
-                    else
-                    {
-                        minimum[axis] = std::min(minimum[axis], values[axis]);
-                        maximum[axis] = std::max(maximum[axis], values[axis]);
-                    }
-                }
-                vTaskDelayUntil(&next_wake, period);
-            }
-
-            // Variation checks help detect movement; they cannot prove immobility.
-            for (unsigned axis = 0; axis < 6; ++axis)
-            {
-                float limit = axis < 3 ? 0.5f : 1.0f;
-                if (maximum[axis] - minimum[axis] > limit)
-                {
-                    ESP_LOGW(tag, "Calibration capture rejected: keep robot still");
-                    return ESP_ERR_INVALID_RESPONSE;
-                }
-            }
-            average.accel_x_m_s2 = static_cast<float>(sums[0] / sample_count);
-            average.accel_y_m_s2 = static_cast<float>(sums[1] / sample_count);
-            average.accel_z_m_s2 = static_cast<float>(sums[2] / sample_count);
-            average.gyro_x_deg_s = static_cast<float>(sums[3] / sample_count);
-            average.gyro_y_deg_s = static_cast<float>(sums[4] / sample_count);
-            average.gyro_z_deg_s = static_cast<float>(sums[5] / sample_count);
-            return ESP_OK;
-        }
-
-        float determinant(const float m[3][3])
-        {
-            return m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-                 - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-                 + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-        }
-
-        bool valid_calibration(const AccelCalibration& value)
-        {
-            // Engineering sanity bounds, not manufacturer accuracy specifications.
-            for (unsigned row = 0; row < 3; ++row)
-            {
-                if (!std::isfinite(value.offset[row]) || std::fabs(value.offset[row]) > 1.5f)
-                    return false;
-                for (unsigned column = 0; column < 3; ++column)
-                {
-                    float entry = value.matrix[row][column];
-                    if (!std::isfinite(entry)) return false;
-                    if (row == column && (entry < 0.8f || entry > 1.2f)) return false;
-                    if (row != column && std::fabs(entry) > 0.2f) return false;
-                }
-            }
-            float det = determinant(value.matrix);
-            return std::isfinite(det) && det > 0.5f && det < 1.5f;
-        }
-
-        bool invert_matrix(const float input[3][3], float output[3][3])
-        {
-            float det = determinant(input);
-            if (!std::isfinite(det) || std::fabs(det) < 0.1f) return false;
-            for (unsigned row = 0; row < 3; ++row)
-            {
-                for (unsigned column = 0; column < 3; ++column)
-                {
-                    unsigned r1 = (column + 1) % 3, r2 = (column + 2) % 3;
-                    unsigned c1 = (row + 1) % 3, c2 = (row + 2) % 3;
-                    output[row][column] =
-                        (input[r1][c1] * input[r2][c2] - input[r1][c2] * input[r2][c1]) / det;
-                }
-            }
-            return true;
-        }
-
-        void correct_acceleration(const AccelCalibration& calibration, ImuReadings& reading)
-        {
-            const float input[3] = {
-                reading.accel_x_m_s2 - calibration.offset[0],
-                reading.accel_y_m_s2 - calibration.offset[1],
-                reading.accel_z_m_s2 - calibration.offset[2]
-            };
-            float output[3] = {};
-            for (unsigned row = 0; row < 3; ++row)
-                for (unsigned column = 0; column < 3; ++column)
-                    output[row] += calibration.matrix[row][column] * input[column];
-            reading.accel_x_m_s2 = output[0];
-            reading.accel_y_m_s2 = output[1];
-            reading.accel_z_m_s2 = output[2];
-        }
-
-        esp_err_t load_accel_calibration()
-        {
-            esp_err_t result = nvs_flash_init();
-            if (result != ESP_OK) return result; // Do not erase existing NVS data.
-            nvs_handle_t handle = 0;
-            result = nvs_open("robot_imu", NVS_READONLY, &handle);
+            ESP_RETURN_ON_ERROR(nvs_flash_init(), tag, "NVS initialization failed");
+            nvs_handle_t handle;
+            esp_err_t result = nvs_open("robot_imu", NVS_READONLY, &handle);
             if (result == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
             if (result != ESP_OK) return result;
 
-            AccelCalibration saved;
-            std::size_t size = sizeof(saved);
-            result = nvs_get_blob(handle, "accel_v2", &saved, &size);
+            std::size_t size = sizeof(saved_offsets);
+            result = nvs_get_blob(handle, offset_key, saved_offsets.data(), &size);
             nvs_close(handle);
             if (result == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;
-            if (result == ESP_ERR_NVS_INVALID_LENGTH ||
-                result == ESP_ERR_NVS_TYPE_MISMATCH ||
-                (result == ESP_OK && (size != sizeof(saved) || !valid_calibration(saved))))
+            if (result == ESP_ERR_NVS_INVALID_LENGTH || result == ESP_ERR_NVS_TYPE_MISMATCH ||
+                (result == ESP_OK && size != sizeof(saved_offsets)))
             {
-                ESP_LOGW(tag, "Saved accelerometer calibration invalid; recalibration needed");
+                ESP_LOGW(tag, "Saved DMP offsets invalid; calibration required");
                 return ESP_OK;
             }
             if (result != ESP_OK) return result;
-            accel_calibration = saved;
-            accel_calibration_loaded = true;
+            offsets_loaded = true;
             return ESP_OK;
         }
 
-        esp_err_t save_accel_calibration(const AccelCalibration& value)
+        esp_err_t connect_imu(uint32_t clock_hz)
         {
-            nvs_handle_t handle = 0;
-            esp_err_t result = nvs_open("robot_imu", NVS_READWRITE, &handle);
-            if (result != ESP_OK) return result;
-            result = nvs_set_blob(handle, "accel_v2", &value, sizeof(value));
-            if (result == ESP_OK) result = nvs_commit(handle);
-            nvs_close(handle);
-            return result;
+            i2c_master_bus_handle_t bus = get_i2c_bus();
+            if (bus == nullptr) return ESP_ERR_INVALID_STATE;
+            i2c_device_config_t config = {};
+            config.dev_addr_length = I2C_ADDR_BIT_LEN_7;
+            config.device_address = 0x68;
+            config.scl_speed_hz = clock_hz;
+            return i2c_master_bus_add_device(bus, &config, &imu_handle);
         }
 
-        bool valid_pose(const ImuReadings& reading, unsigned vertical_axis, bool up)
+        esp_err_t write_offset_word(uint8_t address, int16_t offset)
         {
-            const float values[3] = {
-                reading.accel_x_m_s2, reading.accel_y_m_s2, reading.accel_z_m_s2
-            };
+            const auto word = static_cast<uint16_t>(offset);
+            const uint8_t message[] = {address, static_cast<uint8_t>(word >> 8),
+                                       static_cast<uint8_t>(word)};
+            return i2c_master_transmit(imu_handle, message, sizeof(message), imu_i2c_timeout_ms);
+        }
+
+        esp_err_t write_offsets(const Offsets& offsets)
+        {
+            constexpr uint8_t registers[] = {0x06, 0x08, 0x0A, 0x13, 0x15, 0x17};
+            for (unsigned axis = 0; axis < offsets.size(); ++axis)
+            {
+                ESP_RETURN_ON_ERROR(write_offset_word(registers[axis], offsets[axis]),
+                                    tag, "Offset write failed");
+            }
+            return ESP_OK;
+        }
+
+        esp_err_t quick_calibration_group(unsigned group, unsigned rounds, Offsets& offsets)
+        {
+            const bool accel = group == 0;
+            const uint8_t offset_register = accel ? 0x06 : 0x13;
+            const uint8_t data_register = accel ? 0x3B : 0x43;
+            const float register_scale = accel ? 8.0f : 4.0f;
+            const float gain_scale = 0.76f + 0.04f * rounds;
+            float kp = 0.3f * gain_scale;
+            float ki = (accel ? 20.0f : 90.0f) * gain_scale;
+            int16_t* const group_offsets = offsets.data() + group * 3;
+
+            float integral[3];
+            int16_t temperature_bits[3] = {};
             for (unsigned axis = 0; axis < 3; ++axis)
             {
-                if (!std::isfinite(values[axis])) return false;
-                if (axis != vertical_axis && std::fabs(values[axis]) > 1.5f)
-                    return false;
+                uint8_t data[2];
+                ESP_RETURN_ON_ERROR(read_registers(offset_register + axis * 2, data, sizeof(data)),
+                                    tag, "Quick calibration could not read offset");
+                const auto offset = decode_signed(data[0], data[1]);
+                integral[axis] = offset * register_scale;
+                if (accel) temperature_bits[axis] = offset & 1;
             }
-            float vertical = up ? values[vertical_axis] : -values[vertical_axis];
-            return vertical >= 8.0f && vertical <= 12.0f;
+
+            const auto offset_word = [accel, register_scale, &temperature_bits](float correction,
+                                                                                unsigned axis) {
+                const int offset = static_cast<int>(std::lround(
+                    std::clamp(correction / register_scale, -32768.0f, 32767.0f)));
+                return static_cast<int16_t>(accel ? (offset & ~1) | temperature_bits[axis] : offset);
+            };
+            for (unsigned round = 0; round < rounds; ++round)
+            {
+                unsigned near_target = 0;
+                for (unsigned sample = 0; sample < 100; ++sample)
+                {
+                    int total_error = 0;
+                    for (unsigned axis = 0; axis < 3; ++axis)
+                    {
+                        uint8_t data[2];
+                        ESP_RETURN_ON_ERROR(read_registers(data_register + axis * 2, data, sizeof(data)),
+                                            tag, "Quick calibration sample failed");
+                        const int reading = decode_signed(data[0], data[1]);
+                        const int error = calibration_target[group * 3 + axis] - reading;
+                        total_error += std::abs(error);
+                        integral[axis] += (error * 0.001f) * ki;
+                        const int16_t trial = offset_word(kp * error + integral[axis], axis);
+                        ESP_RETURN_ON_ERROR(write_offset_word(offset_register + axis * 2, trial),
+                                            tag, "Quick calibration trial write failed");
+                    }
+                    if (sample == 99 && total_error > 1000) sample = 0;
+                    if (total_error < (accel ? 100 : 5)) ++near_target;
+                    if (sample > 10 && total_error < 100 && near_target >= 10) break;
+                    vTaskDelay(pdMS_TO_TICKS(1));
+                }
+
+                for (unsigned axis = 0; axis < 3; ++axis)
+                {
+                    group_offsets[axis] = offset_word(integral[axis], axis);
+                    ESP_RETURN_ON_ERROR(write_offset_word(offset_register + axis * 2, group_offsets[axis]),
+                                        tag, "Quick calibration final offset write failed");
+                }
+                kp *= 0.75f;
+                ki *= 0.75f;
+            }
+            return ESP_OK;
+        }
+
+        esp_err_t run_quick_calibration(Offsets& offsets)
+        {
+            // The Arduino quick pass runs with the MPU6050 defaults for these registers.
+            ESP_RETURN_ON_ERROR(write_register(0x19, 0x00), tag, "Quick calibration sample rate failed");
+            ESP_RETURN_ON_ERROR(write_register(0x1A, 0x00), tag, "Quick calibration filter setup failed");
+            vTaskDelay(1);
+            for (unsigned pass = 0; pass < 5; ++pass)
+            {
+                const unsigned rounds = pass == 0 ? 6 : 1;
+                ESP_RETURN_ON_ERROR(quick_calibration_group(0, rounds, offsets),
+                                    tag, "Quick accelerometer calibration failed");
+                ESP_RETURN_ON_ERROR(quick_calibration_group(1, rounds, offsets),
+                                    tag, "Quick gyroscope calibration failed");
+                ESP_LOGI(tag, "Quick offsets: %d %d %d %d %d %d",
+                         offsets[0], offsets[1], offsets[2], offsets[3], offsets[4], offsets[5]);
+            }
+
+            return ESP_OK;
+        }
+
+        esp_err_t average_calibration_readings(unsigned sample_count, CalibrationReadings& average)
+        {
+            CalibrationReadings sums{};
+            constexpr unsigned register_bytes[] = {0, 2, 4, 8, 10, 12};
+            for (unsigned sample = 0; sample < sample_count; ++sample)
+            {
+                uint8_t data[14];
+                ESP_RETURN_ON_ERROR(read_registers(0x3B, data, sizeof(data)),
+                                    tag, "Calibration sample read failed");
+                // Elektor spaces samples with this delay after a 100 kHz motion read.
+                esp_rom_delay_us(3150);
+                for (unsigned axis = 0; axis < average.size(); ++axis)
+                {
+                    const unsigned byte = register_bytes[axis];
+                    sums[axis] += decode_signed(data[byte], data[byte + 1]);
+                }
+            }
+
+            const int count = static_cast<int>(sample_count);
+            for (unsigned axis = 0; axis < average.size(); ++axis)
+                average[axis] = (sums[axis] + count / 2) / count;
+            return ESP_OK;
+        }
+
+        esp_err_t measure_offsets(const Offsets& offsets, unsigned sample_count, CalibrationReadings& readings)
+        {
+            ESP_RETURN_ON_ERROR(write_offsets(offsets), tag, "Trial offset write failed");
+            return average_calibration_readings(sample_count, readings);
+        }
+
+        esp_err_t find_calibration_offsets(Offsets& offsets)
+        {
+            constexpr unsigned search_samples = 1000;
+            constexpr int expansion_step = 1000;
+            constexpr int search_limit = 32000;
+            Offsets low{};
+            Offsets high{};
+            CalibrationReadings low_readings, high_readings;
+
+            // Follow Elektor's expanding brackets, then bisect each axis independently.
+            for (unsigned round = 1; ; ++round)
+            {
+                ESP_LOGI(tag, "IMU calibration: finding offset bounds (%u)", round);
+                ESP_RETURN_ON_ERROR(measure_offsets(low, search_samples, low_readings),
+                                    tag, "Lower offset measurement failed");
+                ESP_RETURN_ON_ERROR(measure_offsets(high, search_samples, high_readings),
+                                    tag, "Upper offset measurement failed");
+
+                bool bracketed = true;
+                for (unsigned axis = 0; axis < offsets.size(); ++axis)
+                {
+                    if (low_readings[axis] >= calibration_target[axis])
+                    {
+                        if (low[axis] <= -search_limit) return ESP_ERR_INVALID_RESPONSE;
+                        low[axis] -= expansion_step;
+                        bracketed = false;
+                    }
+                    if (high_readings[axis] <= calibration_target[axis])
+                    {
+                        if (high[axis] >= search_limit) return ESP_ERR_INVALID_RESPONSE;
+                        high[axis] += expansion_step;
+                        bracketed = false;
+                    }
+                }
+                if (bracketed) break;
+            }
+
+            bool precise = false;
+            bool brackets_were_narrow = false;
+            for (unsigned round = 1; ; ++round)
+            {
+                bool needs_measurement = false;
+                bool brackets_narrow = true;
+                for (unsigned axis = 0; axis < offsets.size(); ++axis)
+                {
+                    const int width = high[axis] - low[axis];
+                    offsets[axis] = width <= 1 ? low[axis] : (low[axis] + high[axis]) / 2;
+                    needs_measurement |= width > 1;
+                    brackets_narrow &= width <= 10;
+                }
+                if (!needs_measurement) return ESP_OK;
+
+                ESP_LOGI(tag, "IMU calibration: narrowing offsets (%u)", round);
+                CalibrationReadings readings;
+                precise |= brackets_were_narrow;
+                brackets_were_narrow = brackets_narrow;
+                const unsigned samples = precise ? 10000 : search_samples;
+                ESP_RETURN_ON_ERROR(measure_offsets(offsets, samples, readings),
+                                    tag, "Midpoint measurement failed");
+                for (unsigned axis = 0; axis < offsets.size(); ++axis)
+                {
+                    if (readings[axis] > calibration_target[axis])
+                        high[axis] = offsets[axis];
+                    else
+                        low[axis] = offsets[axis];
+                }
+            }
         }
     }
 
     esp_err_t init_imu()
     {
-        i2c_master_bus_handle_t bus = get_i2c_bus();
-        if (bus == nullptr || imu_handle != nullptr) return ESP_ERR_INVALID_STATE;
-        i2c_device_config_t config = {};
-        config.dev_addr_length = I2C_ADDR_BIT_LEN_7;
-        config.device_address = 0x68;
-        config.scl_speed_hz = 100000;
-        ESP_RETURN_ON_ERROR(
-            i2c_master_bus_add_device(bus, &config, &imu_handle),
-            tag, "IMU connection setup failed");
+        if (imu_handle != nullptr) return ESP_ERR_INVALID_STATE;
+        ESP_RETURN_ON_ERROR(connect_imu(100000), tag, "Calibration I2C connection failed");
 
         uint8_t identity_register = 0x75;
         uint8_t identity = 0;
         ESP_RETURN_ON_ERROR(
             i2c_master_transmit_receive(
-                imu_handle, &identity_register, 1, &identity, 1, 100),
+                imu_handle, &identity_register, 1, &identity, 1, imu_i2c_timeout_ms),
             tag, "IMU identity read failed");
         ESP_LOGD(tag, "Sensor identity: 0x%02X", static_cast<unsigned int>(identity));
         if (identity != 0x68) return ESP_ERR_INVALID_RESPONSE;
@@ -259,121 +492,192 @@ namespace robot_hardware
         vTaskDelay(pdMS_TO_TICKS(100) + 1);
         ESP_RETURN_ON_ERROR(write_register(0x6B, 0x01), tag, "IMU wake failed");
         ESP_RETURN_ON_ERROR(write_register(0x6C, 0x00), tag, "IMU axis setup failed");
-        // Filtering and a 100 Hz sensor sample rate.
-        ESP_RETURN_ON_ERROR(write_register(0x1A, 0x03), tag, "IMU filter setup failed");
-        ESP_RETURN_ON_ERROR(write_register(0x19, 0x09), tag, "IMU sample-rate setup failed");
         // Gyroscope +/-250 degrees/s, accelerometer +/-2 g.
         ESP_RETURN_ON_ERROR(write_register(0x1B, 0x00), tag, "Gyroscope range setup failed");
         ESP_RETURN_ON_ERROR(write_register(0x1C, 0x00), tag, "Accelerometer range setup failed");
         vTaskDelay(pdMS_TO_TICKS(100) + 1);
-        ESP_RETURN_ON_ERROR(load_accel_calibration(), tag, "Calibration storage setup failed");
+        ESP_RETURN_ON_ERROR(load_offsets(), tag, "Calibration storage setup failed");
         ready = true;
         return ESP_OK;
     }
 
-    esp_err_t calibrate_gyro()
+    bool has_imu_offset_calibration()
     {
-        ImuReadings average = {};
-        esp_err_t result = stationary_average(average);
-        if (result != ESP_OK) return result;
-        gyro_bias[0] = average.gyro_x_deg_s;
-        gyro_bias[1] = average.gyro_y_deg_s;
-        gyro_bias[2] = average.gyro_z_deg_s;
-        ESP_LOGD(tag, "Gyroscope offsets deg/s: X=%.3f Y=%.3f Z=%.3f",
-                 gyro_bias[0], gyro_bias[1], gyro_bias[2]);
+        return offsets_loaded;
+    }
+
+    esp_err_t calibrate_imu_offsets()
+    {
+        if (!ready || dmp_start_attempted) return ESP_ERR_INVALID_STATE;
+
+        Offsets quick_offsets{};
+        ESP_LOGI(tag, "IMU calibration: quick PI pass");
+        ESP_RETURN_ON_ERROR(run_quick_calibration(quick_offsets), tag, "Quick calibration failed");
+
+        Offsets offsets{};
+        ESP_LOGI(tag, "IMU calibration: independent offset search");
+        ESP_RETURN_ON_ERROR(find_calibration_offsets(offsets), tag, "Offset search failed");
+        ESP_LOGI(tag, "IMU calibration: verifying corrected readings; keep still");
+        CalibrationReadings verified;
+        ESP_RETURN_ON_ERROR(measure_offsets(offsets, 10000, verified),
+                            tag, "Corrected sample verification failed");
+        ESP_LOGI(tag, "Corrected raw counts: accel=(%d,%d,%d), gyro=(%d,%d,%d)",
+                 verified[0], verified[1], verified[2], verified[3], verified[4], verified[5]);
+        ESP_LOGI(tag, "Search offsets: %d %d %d %d %d %d",
+                 offsets[0], offsets[1], offsets[2], offsets[3], offsets[4], offsets[5]);
         return ESP_OK;
     }
 
-    bool has_accel_calibration()
+    esp_err_t save_imu_offsets(const ImuOffsets& offsets)
     {
-        return ready && accel_calibration_loaded;
+        if (!ready || dmp_start_attempted) return ESP_ERR_INVALID_STATE;
+        nvs_handle_t handle;
+        ESP_RETURN_ON_ERROR(nvs_open("robot_imu", NVS_READWRITE, &handle),
+                            tag, "Offset storage open failed");
+        esp_err_t result = nvs_set_blob(handle, offset_key, offsets.data(), sizeof(offsets));
+        if (result == ESP_OK) result = nvs_commit(handle);
+        nvs_close(handle);
+        if (result != ESP_OK) return result;
+
+        saved_offsets = offsets;
+        offsets_loaded = true;
+        return ESP_OK;
     }
 
-    esp_err_t capture_accel_pose(ImuReadings& average)
+    esp_err_t start_imu_dmp()
     {
-        // Always capture uncorrected data, even when replacing a saved calibration.
-        return stationary_average(average);
-    }
+        if (!ready || dmp_start_attempted || !offsets_loaded)
+            return ESP_ERR_INVALID_STATE;
+        dmp_start_attempted = true;
 
-    esp_err_t calibrate_accel(const AccelCalibrationSamples& samples)
-    {
-        if (!ready) return ESP_ERR_INVALID_STATE;
-        const ImuReadings* poses[6] = {
-            &samples.x_up, &samples.x_down, &samples.y_up,
-            &samples.y_down, &samples.z_up, &samples.z_down
+        // The balancing sketch uses 400 kHz after calibration at Wire's default speed.
+        ESP_RETURN_ON_ERROR(i2c_master_bus_rm_device(imu_handle), tag, "Calibration I2C disconnect failed");
+        imu_handle = nullptr;
+        ESP_RETURN_ON_ERROR(connect_imu(400000), tag, "DMP I2C connection failed");
+
+        // The reference resets the MPU6050 before configuring MotionApps.
+        ESP_RETURN_ON_ERROR(write_register(0x6B, 0x80), tag, "DMP sensor reset failed");
+        vTaskDelay(pdMS_TO_TICKS(30));
+        ESP_RETURN_ON_ERROR(write_register(0x6B, 0x00), tag, "DMP sensor wake failed");
+
+        const uint8_t setup[][2] = {
+            {0x25, 0x7F}, {user_control_register, 0x00},
+            {0x25, 0x68}, {user_control_register, 0x02}
         };
-        for (unsigned pose = 0; pose < 6; ++pose)
+        for (const auto& setting : setup)
         {
-            if (!valid_pose(*poses[pose], pose / 2, pose % 2 == 0))
-            {
-                ESP_LOGW(tag, "Accelerometer calibration rejected: pose %u has wrong orientation", pose + 1);
-                return ESP_ERR_INVALID_RESPONSE;
-            }
+            ESP_RETURN_ON_ERROR(write_register(setting[0], setting[1]), tag, "DMP I2C setup failed");
         }
+        vTaskDelay(pdMS_TO_TICKS(20));
 
-        // Assume each pair is a known +/-g pose in the board reference frame.
-        // The six-pose linear fit uses every measured axis, not just the vertical one.
-        float measurements[6][3] = {};
-        AccelCalibration candidate;
-        for (unsigned pose = 0; pose < 6; ++pose)
+        const uint8_t config[][2] = {
+            {0x6B, 0x03}, // Z gyro PLL
+            {0x38, 0x12}, // DMP and FIFO overflow status
+            {0x19, 0x04}, // 200 Hz sensor samples
+            {0x1A, 0x0B}, // TEMP_OUT_L frame sync and 42 Hz gyro filter
+            {0x1B, 0x18}, // +/-2000 degrees/s gyro range
+            {0x23, 0x00}, // Only the DMP writes to FIFO
+            {0x1F, 2}, {0x21, 156}, {0x20, 80}, {0x22, 0} // Motion detection settings
+        };
+        for (const auto& setting : config)
         {
-            measurements[pose][0] = poses[pose]->accel_x_m_s2;
-            measurements[pose][1] = poses[pose]->accel_y_m_s2;
-            measurements[pose][2] = poses[pose]->accel_z_m_s2;
-            for (unsigned axis = 0; axis < 3; ++axis)
-                candidate.offset[axis] += measurements[pose][axis] / 6.0f;
+            ESP_RETURN_ON_ERROR(write_register(setting[0], setting[1]), tag, "DMP sensor config failed");
         }
-        float response[3][3] = {};
-        for (unsigned row = 0; row < 3; ++row)
-            for (unsigned column = 0; column < 3; ++column)
-                response[row][column] =
-                    (measurements[2 * column][row] - measurements[2 * column + 1][row]) / (2.0f * gravity);
+        ESP_RETURN_ON_ERROR(write_dmp_memory(0, 0, mpu6050_dmp_firmware, sizeof(mpu6050_dmp_firmware)),
+                            tag, "DMP firmware verification failed");
+        constexpr uint8_t fifo_rate[] = {0x00, 0x01}; // 100 Hz FIFO output
+        ESP_RETURN_ON_ERROR(write_dmp_memory(2, 0x16, fifo_rate, sizeof(fifo_rate)),
+                            tag, "DMP FIFO rate setup failed");
 
-        if (!invert_matrix(response, candidate.matrix) || !valid_calibration(candidate))
-            return ESP_ERR_INVALID_RESPONSE;
+        uint8_t temperature_trim = 0;
+        ESP_RETURN_ON_ERROR(read_registers(0x00, &temperature_trim, 1),
+                            tag, "OTP status read failed");
+        ESP_RETURN_ON_ERROR(write_register(0x00, temperature_trim & 0xFEu),
+                            tag, "OTP status clear failed");
 
-        // Reject captures inconsistent with this linear model before writing flash.
-        // This checks the fit to the captures; it is not an independent accuracy test.
-        float maximum_error = 0.0f;
-        for (unsigned pose = 0; pose < 6; ++pose)
+        ESP_RETURN_ON_ERROR(write_offsets(saved_offsets), tag, "DMP offset setup failed");
+        ESP_LOGI(tag, "MPU6050 offsets: accel=(%d,%d,%d), gyro=(%d,%d,%d)",
+                 saved_offsets[0], saved_offsets[1], saved_offsets[2],
+                 saved_offsets[3], saved_offsets[4], saved_offsets[5]);
+
+        ESP_RETURN_ON_ERROR(init_dmp_interrupt(), tag, "DMP interrupt setup failed");
+        const uint8_t start[][2] = {
+            {0x70, 0x03}, {0x71, 0x00}, // DMP entry point
+            {user_control_register, 0x0C}, // Reset DMP and FIFO while disabled
+            {user_control_register, dmp_enable | fifo_enable}
+        };
+        for (const auto& setting : start)
         {
-            ImuReadings corrected = *poses[pose];
-            correct_acceleration(candidate, corrected);
-            const float values[] = {corrected.accel_x_m_s2, corrected.accel_y_m_s2, corrected.accel_z_m_s2};
-            for (unsigned axis = 0; axis < 3; ++axis)
-            {
-                float expected = axis == pose / 2 ? (pose % 2 == 0 ? gravity : -gravity) : 0.0f;
-                maximum_error = std::max(maximum_error, std::fabs(values[axis] - expected));
-            }
+            ESP_RETURN_ON_ERROR(write_register(setting[0], setting[1]), tag, "DMP start failed");
         }
-        if (maximum_error > 0.3f)
-        {
-            ESP_LOGW(tag, "Calibration captures inconsistent: maximum fit error %.3f m/s^2", maximum_error);
-            return ESP_ERR_INVALID_RESPONSE;
-        }
-        esp_err_t result = save_accel_calibration(candidate);
-        if (result != ESP_OK) return result;
-        accel_calibration = candidate;
-        accel_calibration_loaded = true;
-        ESP_LOGI(tag, "Matrix calibration saved; capture fit error %.3f m/s^2", maximum_error);
+        dmp_ready = true;
         return ESP_OK;
     }
 
-    esp_err_t read_uncalibrated_imu(ImuReadings& readings)
+    bool imu_dmp_interrupt_pending()
     {
-        return read_raw_imu(readings);
+        return dmp_ready && dmp_interrupt;
     }
 
-    esp_err_t read_imu(ImuReadings& readings)
+    esp_err_t reset_imu_dmp_fifo()
     {
-        ImuReadings sample = {};
-        esp_err_t result = read_raw_imu(sample);
-        if (result != ESP_OK) return result;
-        correct_acceleration(accel_calibration, sample);
-        sample.gyro_x_deg_s -= gyro_bias[0];
-        sample.gyro_y_deg_s -= gyro_bias[1];
-        sample.gyro_z_deg_s -= gyro_bias[2];
-        readings = sample;
+        if (!dmp_ready) return ESP_ERR_INVALID_STATE;
+
+        // Disable FIFO writes for the reset while retaining DMP orientation state.
+        ESP_RETURN_ON_ERROR(write_register(user_control_register, dmp_enable, imu_i2c_timeout_ms),
+                            tag, "DMP FIFO disable failed");
+        ESP_RETURN_ON_ERROR(write_register(user_control_register, dmp_enable | fifo_reset, imu_i2c_timeout_ms),
+                            tag, "DMP FIFO reset failed");
+        uint8_t status = 0;
+        ESP_RETURN_ON_ERROR(read_registers(0x3A, &status, 1, imu_i2c_timeout_ms),
+                            tag, "DMP status clear failed");
+        dmp_interrupt = false;
+        ESP_RETURN_ON_ERROR(write_register(user_control_register, dmp_enable | fifo_enable, imu_i2c_timeout_ms),
+                            tag, "DMP FIFO enable failed");
+        return ESP_OK;
+    }
+
+    esp_err_t read_imu_dmp_pitch(double& pitch_deg, bool& more_packets)
+    {
+        more_packets = false;
+        if (!dmp_ready) return ESP_ERR_INVALID_STATE;
+
+        dmp_interrupt = false;
+        uint8_t status = 0;
+        ESP_RETURN_ON_ERROR(read_registers(0x3A, &status, 1), tag, "DMP status read failed");
+        std::size_t bytes = 0;
+        do
+        {
+            uint8_t count[2] = {};
+            ESP_RETURN_ON_ERROR(read_registers(fifo_count_register, count, sizeof(count)),
+                                tag, "DMP count read failed");
+            bytes = (static_cast<unsigned>(count[0]) << 8) | count[1];
+            if ((status & 0x10) || bytes >= fifo_capacity) return ESP_ERR_INVALID_SIZE;
+            if ((status & 0x02) == 0)
+            {
+                more_packets = bytes >= packet_size;
+                return ESP_ERR_NOT_FOUND;
+            }
+        }
+        while (bytes < packet_size);
+
+        uint8_t packet[packet_size] = {};
+        ESP_RETURN_ON_ERROR(read_registers(fifo_data_register, packet, sizeof(packet), imu_i2c_timeout_ms),
+                            tag, "DMP packet read failed");
+
+        constexpr float scale = 1.0f / 16384.0f;
+        const float w = decode_signed(packet[0], packet[1]) * scale;
+        const float x = decode_signed(packet[4], packet[5]) * scale;
+        const float y = decode_signed(packet[8], packet[9]) * scale;
+        const float z = decode_signed(packet[12], packet[13]) * scale;
+        const float gravity_x = 2.0f * (x*z - w*y);
+        const float gravity_y = 2.0f * (w*x + y*z);
+        const float gravity_z = w*w - x*x - y*y + z*z;
+        constexpr double pi = 3.14159265358979323846;
+        float pitch = std::atan2(gravity_x, std::sqrt(gravity_y * gravity_y + gravity_z * gravity_z));
+        if (gravity_z < 0) pitch = static_cast<float>((pitch > 0.0f ? pi : -pi) - pitch);
+        pitch_deg = pitch * 180.0f / pi + 180.0;
+        more_packets = bytes >= 2 * packet_size;
         return ESP_OK;
     }
 }
