@@ -4,6 +4,7 @@ namespace robot_board
 {
     constexpr int i2c_sda_pin = 5;
     constexpr int i2c_scl_pin = 4;
+    constexpr int imu_interrupt_pin = 6;
 
     constexpr int motor_a_enable_pin = 46;
     constexpr int motor_a_input_1_pin = 7;

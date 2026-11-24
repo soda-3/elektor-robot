@@ -2,19 +2,35 @@
 
 namespace robot_control
 {
-    class BalanceController
+    enum class DriveDirection { Neutral, Forward, Reverse, Left, Right };
+
+    struct BalancePwm
+    {
+        int right;
+        int left;
+    };
+
+    struct MotorCalibration
+    {
+        int minimum_pwm = 43;
+        double left_multiplier = 1.0;
+        double right_multiplier = 1.01;
+    };
+
+    class BalancePid
     {
     public:
-        bool update(float tilt_deg,
-                    float tilt_rate_deg_s,
-                    float target_tilt_deg = 0.0f);
+        explicit BalancePid(double initial_pitch_deg)
+            : previous_pitch_deg_(initial_pitch_deg) {}
 
-        float command() const
-        {
-            return command_;
-        }
+        double update(double pitch_deg, double target_deg);
 
     private:
-        float command_ = 0.0f;
+        double integral_ = 0.0;
+        double previous_pitch_deg_;
     };
+
+    double drive_target(DriveDirection direction, double previous_target_deg);
+    BalancePwm balance_motor_pwm(double pid_output, DriveDirection direction,
+                                 const MotorCalibration& calibration = {});
 }
