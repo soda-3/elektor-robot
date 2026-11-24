@@ -1,8 +1,11 @@
 #include "robot_app.hpp"
 #include "robot_balance.hpp"
 #include "robot_motor_calibration.hpp"
+#include "robot_wheel_speed.hpp"
 #include "nvs.h"
 #include "esp_timer.h"
+#include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdlib>
@@ -25,6 +28,46 @@ namespace robot_app
 {
     namespace
     {
+        std::atomic<bool> forward_blocked{true};
+
+        void monitor_forward_distance(void*)
+        {
+            constexpr float stop_distance_cm = 40.0f;
+            constexpr float clear_distance_cm = 50.0f;
+
+            const esp_err_t result = robot_hardware::init_ultrasonic();
+            if (result != ESP_OK)
+            {
+                forward_blocked.store(true);
+                ESP_LOGW("robot_app", "Ultrasonic setup failed (%s); forward drive blocked",
+                         esp_err_to_name(result));
+                vTaskDelete(nullptr);
+                return;
+            }
+
+            bool blocked = false;
+            forward_blocked.store(blocked);
+            while (true)
+            {
+                float distance_cm = 0.0f;
+                if (robot_hardware::read_distance_cm(distance_cm) != ESP_OK)
+                {
+                    vTaskDelay(1);
+                    continue;
+                }
+
+                const bool obstacle = blocked ? distance_cm < clear_distance_cm
+                                              : distance_cm <= stop_distance_cm;
+                if (obstacle != blocked)
+                {
+                    blocked = obstacle;
+                    forward_blocked.store(blocked);
+                    ESP_LOGI("robot_app", "Forward drive %s at %.1f cm",
+                             blocked ? "blocked" : "clear", distance_cm);
+                }
+            }
+        }
+
         char read_control_key()
         {
             char key = 0;
@@ -136,6 +179,13 @@ namespace robot_app
         {
             using robot_control::DriveDirection;
             constexpr int64_t pid_period_ms = 10;
+            constexpr int64_t speed_period_ms = 50;
+            constexpr int64_t maximum_speed_sample_gap_ms = 150;
+            constexpr double speed_gain_deg_per_rpm = 0.02;
+            constexpr double maximum_speed_correction_deg = 1.0;
+            robot_control::WheelSpeedEstimator wheel_speed;
+            int64_t last_speed_ms = 0;
+            double speed_correction_deg = 0.0;
             constexpr double first_input_deg = 0.0;
             ESP_LOGI("robot_app", "Starting Elektor balance baseline");
             int64_t last_pid_ms = esp_timer_get_time() / 1000 - pid_period_ms;
@@ -161,10 +211,47 @@ namespace robot_app
                 // Match the Arduino loop: compute while waiting, and read the FIFO on a data-ready edge.
                 while (!more_packets && !robot_hardware::imu_dmp_interrupt_pending())
                 {
+                    if (direction == DriveDirection::Forward && forward_blocked.load())
+                        direction = DriveDirection::Neutral;
+
                     const int64_t now_ms = esp_timer_get_time() / 1000;
                     if (now_ms - last_pid_ms >= pid_period_ms)
                     {
-                        output = pid.update(latest_pitch, target);
+                        if (direction != DriveDirection::Neutral)
+                        {
+                            last_speed_ms = 0;
+                            speed_correction_deg = 0.0;
+                        }
+                        else if (last_speed_ms == 0 || now_ms - last_speed_ms >= speed_period_ms)
+                        {
+                            const int64_t elapsed_ms = last_speed_ms == 0
+                                ? speed_period_ms : now_ms - last_speed_ms;
+                            if (last_speed_ms == 0 || elapsed_ms > maximum_speed_sample_gap_ms)
+                                wheel_speed = {};
+                            last_speed_ms = now_ms;
+
+                            robot_hardware::EncoderCounts counts;
+                            if (robot_hardware::read_encoder_counts(counts) == ESP_OK &&
+                                wheel_speed.update(counts.motor_a, counts.motor_b, elapsed_ms * 0.001f))
+                            {
+                                const auto& speeds = wheel_speed.speeds();
+                                const double forward_rpm = 0.5 * (speeds.right_rpm + speeds.left_rpm);
+                                // Lower the pitch target to lean back when rolling forward.
+                                speed_correction_deg = std::clamp(
+                                    -speed_gain_deg_per_rpm * forward_rpm,
+                                    -maximum_speed_correction_deg, maximum_speed_correction_deg);
+                            }
+                            else
+                            {
+                                wheel_speed = {};
+                                speed_correction_deg = 0.0;
+                            }
+                        }
+
+                        const double pid_target = direction == DriveDirection::Neutral
+                            ? robot_control::drive_target(direction, target) + speed_correction_deg
+                            : target;
+                        output = pid.update(latest_pitch, pid_target);
                         last_pid_ms = now_ms;
                     }
                     target = robot_control::drive_target(direction, target);
@@ -221,10 +308,6 @@ namespace robot_app
         }
         ESP_LOGI("robot_app", "IMU setup: PASS");
 
-        result = robot_hardware::init_ultrasonic();
-        if (result != ESP_OK)
-            ESP_LOGW("robot_app", "Ultrasonic setup unavailable (%s)", esp_err_to_name(result));
-
         result = robot_hardware::init_voltage_monitor();
         if (result == ESP_OK)
         {
@@ -276,6 +359,14 @@ namespace robot_app
         else if (motor_calibration != ESP_ERR_NVS_NOT_FOUND)
             ESP_LOGW("robot_app", "Motor calibration unavailable (%s). Using Elektor defaults.",
                      esp_err_to_name(motor_calibration));
+        // The balance loop runs on CPU 1 in this firmware configuration.
+        if (xTaskCreatePinnedToCore(monitor_forward_distance, "wall_sensor", 4096,
+                                    nullptr, tskIDLE_PRIORITY + 1, nullptr, 0) != pdPASS)
+        {
+            forward_blocked.store(true);
+            ESP_LOGW("robot_app", "Ultrasonic task unavailable; forward drive blocked");
+        }
+
         run_balance(calibration);
     }
 }
