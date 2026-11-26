@@ -32,8 +32,8 @@ namespace robot_app
 
         void monitor_forward_distance(void*)
         {
-            constexpr float stop_distance_cm = 40.0f;
-            constexpr float clear_distance_cm = 50.0f;
+            constexpr float stop_distance_cm = 60.0f;
+            constexpr float clear_distance_cm = 70.0f;
 
             const esp_err_t result = robot_hardware::init_ultrasonic();
             if (result != ESP_OK)
