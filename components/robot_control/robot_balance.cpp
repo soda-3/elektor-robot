@@ -28,30 +28,37 @@ namespace robot_control
     {
         switch (direction)
         {
-            case DriveDirection::Neutral: return 178.0;     // changed from default 180.0
-            case DriveDirection::Forward: return 179.0;     // changed from default 182.0
-            case DriveDirection::Reverse: return 177.0;     // changed from default 178.0
+            case DriveDirection::Neutral: return 178.0;
+            case DriveDirection::Forward: return 179.0;
+            case DriveDirection::Reverse: return 177.0;
             case DriveDirection::Left:
             case DriveDirection::Right: return previous_target_deg;
         }
-        return 178.0;                                       // changed from default 180.0
+        return 178.0;
     }
 
     BalancePwm balance_motor_pwm(double pid_output, DriveDirection direction,
                                  const MotorCalibration& calibration)
     {
         constexpr double turn_pwm = 40.0;
-        const double turn_adjustment = pid_output < 0.0f ? -turn_pwm : turn_pwm;
+        double steering_pwm = 0.0;
+
+        if (direction == DriveDirection::Left)
+            steering_pwm = -turn_pwm;
+        else if (direction == DriveDirection::Right)
+            steering_pwm = turn_pwm;
+
         const auto apply_minimum = [&calibration](double value) {
             const int pwm = static_cast<int>(std::clamp(
                 value, -static_cast<double>(maximum_pwm), static_cast<double>(maximum_pwm)));
             const int magnitude = std::max(std::abs(pwm), calibration.minimum_pwm);
             return pwm < 0 ? magnitude : -magnitude;
         };
-        const int right = apply_minimum(
-            pid_output + (direction == DriveDirection::Right ? turn_adjustment : 0.0f));
-        const int left = apply_minimum(
-            pid_output + (direction == DriveDirection::Left ? turn_adjustment : 0.0f));
+
+        // apply_minimum reverses the PID sign to produce forward-positive wheel commands.
+        const int right = apply_minimum(pid_output + steering_pwm);
+        const int left = apply_minimum(pid_output - steering_pwm);
+
         return {static_cast<int>(right * calibration.right_multiplier),
                 static_cast<int>(left * calibration.left_multiplier)};
     }

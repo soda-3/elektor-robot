@@ -1,6 +1,7 @@
 #include "robot_app.hpp"
 #include "robot_balance.hpp"
 #include "robot_motor_calibration.hpp"
+#include "robot_remote.hpp"
 #include "robot_wheel_speed.hpp"
 #include "nvs.h"
 #include "esp_timer.h"
@@ -29,11 +30,12 @@ namespace robot_app
     namespace
     {
         std::atomic<bool> forward_blocked{true};
+        std::atomic<char> drive_trace{'N'};
 
         void monitor_forward_distance(void*)
         {
-            constexpr float stop_distance_cm = 60.0f;
-            constexpr float clear_distance_cm = 70.0f;
+            constexpr float stop_distance_cm = 50.0f;
+            constexpr float clear_distance_cm = 60.0f;
 
             const esp_err_t result = robot_hardware::init_ultrasonic();
             if (result != ESP_OK)
@@ -46,9 +48,23 @@ namespace robot_app
             }
 
             bool blocked = false;
+            char previous_mode = 'N';
             forward_blocked.store(blocked);
             while (true)
             {
+                // Log only changes, on the sensor core instead of in the balance loop.
+                const char mode = drive_trace.load(std::memory_order_relaxed);
+                if (mode != previous_mode)
+                {
+                    if (mode == 'N') ESP_LOGI("robot_app", "Drive trace: neutral");
+                    else if (mode == 'S') ESP_LOGI("robot_app", "Drive trace: motors off");
+                    else if (mode >= 'a' && mode <= 'z')
+                        ESP_LOGI("robot_app", "Drive trace: serial %c", std::toupper(mode));
+                    else
+                        ESP_LOGI("robot_app", "Drive trace: phone %c", mode);
+                    previous_mode = mode;
+                }
+
                 float distance_cm = 0.0f;
                 if (robot_hardware::read_distance_cm(distance_cm) != ESP_OK)
                 {
@@ -175,7 +191,22 @@ namespace robot_app
             return result;
         }
 
-        void run_balance(const robot_control::MotorCalibration& calibration)
+        bool select_drive_direction(char key, robot_control::DriveDirection& direction)
+        {
+            using robot_control::DriveDirection;
+            switch (std::toupper(static_cast<unsigned char>(key)))
+            {
+                case 'F': direction = DriveDirection::Forward; return true;
+                case 'B': direction = DriveDirection::Reverse; return true;
+                case 'L': direction = DriveDirection::Left; return true;
+                case 'R': direction = DriveDirection::Right; return true;
+                case 'N': direction = DriveDirection::Neutral; return true;
+                default: return false;
+            }
+        }
+
+        void run_balance(const robot_control::MotorCalibration& calibration, bool dashboard_ready,
+                         float startup_voltage)
         {
             using robot_control::DriveDirection;
             constexpr int64_t pid_period_ms = 10;
@@ -188,6 +219,7 @@ namespace robot_app
             double speed_correction_deg = 0.0;
             constexpr double first_input_deg = 0.0;
             ESP_LOGI("robot_app", "Starting Elektor balance baseline");
+            ESP_LOGI("robot_app", "Drive trace active (hold-to-drive)");
             int64_t last_pid_ms = esp_timer_get_time() / 1000 - pid_period_ms;
             double latest_pitch = first_input_deg;
             robot_control::BalancePid pid(first_input_deg);
@@ -195,28 +227,85 @@ namespace robot_app
             double target = 180.0;
             double output = 0.0;
             bool more_packets = false;
+            constexpr int64_t dashboard_status_period_ms = 100;
+            constexpr int64_t maximum_status_pitch_age_ms = 200;
+            bool phone_driving = false;
+            int64_t last_status_ms = 0;
+            int64_t last_pitch_ms = -1;
 
             while (true)
             {
-                const char key = read_control_key();
-                switch (key)
+                const char serial_key = read_control_key();
+                if (select_drive_direction(serial_key, direction))
                 {
-                    case 'F': case 'f': direction = DriveDirection::Forward; break;
-                    case 'B': case 'b': direction = DriveDirection::Reverse; break;
-                    case 'L': case 'l': direction = DriveDirection::Left; break;
-                    case 'R': case 'r': direction = DriveDirection::Right; break;
-                    case 'N': case 'n': direction = DriveDirection::Neutral; break;
+                    phone_driving = false;
+                    drive_trace.store(direction == DriveDirection::Neutral ? 'N' :
+                        static_cast<char>(std::tolower(static_cast<unsigned char>(serial_key))),
+                        std::memory_order_relaxed);
                 }
 
                 // Match the Arduino loop: compute while waiting, and read the FIFO on a data-ready edge.
                 while (!more_packets && !robot_hardware::imu_dmp_interrupt_pending())
                 {
                     if (direction == DriveDirection::Forward && forward_blocked.load())
+                    {
+                        if (phone_driving) robot_remote::block_phone_forward();
                         direction = DriveDirection::Neutral;
+                        phone_driving = false;
+                        drive_trace.store('N', std::memory_order_relaxed);
+                    }
 
                     const int64_t now_ms = esp_timer_get_time() / 1000;
                     if (now_ms - last_pid_ms >= pid_period_ms)
                     {
+                        if (dashboard_ready)
+                        {
+                            const char command = robot_remote::read_command();
+                            if (command == 'S')
+                            {
+                                const esp_err_t stop = robot_hardware::set_motor_pwm(0, 0);
+                                robot_remote::Status status{};
+                                status.stopped = true;
+                                status.fault = stop != ESP_OK;
+                                if (stop == ESP_OK) drive_trace.store('S', std::memory_order_relaxed);
+                                robot_remote::update_status(status);
+                                ESP_LOGI("robot_app", "Dashboard motor stop (%s); reset to resume",
+                                         esp_err_to_name(stop));
+                                return;
+                            }
+
+                            if (command == 'D' && phone_driving)
+                            {
+                                direction = DriveDirection::Neutral;
+                                phone_driving = false;
+                                drive_trace.store('N', std::memory_order_relaxed);
+                            }
+                            else if (command == 'F' && forward_blocked.load())
+                            {
+                                robot_remote::block_phone_forward();
+                            }
+                            else if (select_drive_direction(command, direction))
+                            {
+                                phone_driving = true;
+                                drive_trace.store(command, std::memory_order_relaxed);
+                                // Turning starts at the upright target, even after a forward or reverse move.
+                                if (direction == DriveDirection::Left || direction == DriveDirection::Right)
+                                    target = robot_control::drive_target(DriveDirection::Neutral, target);
+                            }
+
+                            if (last_pitch_ms >= 0 && now_ms - last_pitch_ms <= maximum_status_pitch_age_ms &&
+                                now_ms - last_status_ms >= dashboard_status_period_ms)
+                            {
+                                robot_remote::Status status{};
+                                status.running = true;
+                                status.forward_blocked = forward_blocked.load();
+                                status.tilt_deg = static_cast<float>(
+                                    latest_pitch - robot_control::drive_target(DriveDirection::Neutral, target));
+                                status.startup_voltage = startup_voltage;
+                                robot_remote::update_status(status);
+                                last_status_ms = now_ms;
+                            }
+                        }
                         if (direction != DriveDirection::Neutral)
                         {
                             last_speed_ms = 0;
@@ -260,8 +349,11 @@ namespace robot_app
                 }
 
                 // A failed transfer leaves the last pitch in use. Overflow triggers a FIFO reset.
-                if (robot_hardware::read_imu_dmp_pitch(latest_pitch, more_packets) == ESP_ERR_INVALID_SIZE)
+                const esp_err_t imu_result = robot_hardware::read_imu_dmp_pitch(latest_pitch, more_packets);
+                if (imu_result == ESP_ERR_INVALID_SIZE)
                     robot_hardware::reset_imu_dmp_fifo();
+                else if (dashboard_ready && imu_result == ESP_OK)
+                    last_pitch_ms = esp_timer_get_time() / 1000;
             }
         }
     }
@@ -308,10 +400,10 @@ namespace robot_app
         }
         ESP_LOGI("robot_app", "IMU setup: PASS");
 
+        float supply_voltage = 0.0f;
         result = robot_hardware::init_voltage_monitor();
         if (result == ESP_OK)
         {
-            float supply_voltage = 0.0f;
             result = robot_hardware::read_supply_voltage(supply_voltage);
             if (result == ESP_OK)
                 ESP_LOGI("robot_app", "Motor supply voltage: %.2f V", supply_voltage);
@@ -344,6 +436,11 @@ namespace robot_app
             return;
         }
 
+        esp_err_t remote_result = robot_remote::init_wifi_ap();
+        if (remote_result == ESP_OK) remote_result = robot_remote::start_dashboard();
+        if (remote_result != ESP_OK)
+            ESP_LOGW("robot_app", "Wi-Fi dashboard unavailable (%s)", esp_err_to_name(remote_result));
+
         result = robot_hardware::start_imu_dmp();
         if (result != ESP_OK)
         {
@@ -367,6 +464,6 @@ namespace robot_app
             ESP_LOGW("robot_app", "Ultrasonic task unavailable; forward drive blocked");
         }
 
-        run_balance(calibration);
+        run_balance(calibration, remote_result == ESP_OK, supply_voltage);
     }
 }

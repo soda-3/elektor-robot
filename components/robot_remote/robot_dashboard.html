@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Elektor Robot</title>
+<style>
+body{font:18px system-ui,sans-serif;background:#111827;color:#f3f4f6;max-width:440px;margin:auto;padding:20px}
+h1{font-size:26px}#state{font-weight:bold;color:#93c5fd}dl{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+dd{text-align:right;margin:0}section{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:20px 0}
+button{font:inherit;font-weight:600;min-height:64px;border:0;border-radius:10px;background:#bfdbfe;color:#111827;touch-action:manipulation}
+button:disabled{opacity:.35}#stop{background:#ef4444;color:white;grid-column:span 2;min-height:80px}
+p{line-height:1.5;font-size:16px}#message{min-height:3em}small{color:#cbd5e1}
+.drive-pad{grid-template-columns:repeat(3,minmax(0,1fr));grid-template-areas:". forward ." "left backward right"}
+.drive-pad,.drive-pad button{touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.drive-pad button{font-size:1.1rem}
+.drive-pad button.holding{background:#60a5fa}
+[data-direction="F"]{grid-area:forward}[data-direction="B"]{grid-area:backward}
+[data-direction="L"]{grid-area:left}[data-direction="R"]{grid-area:right}
+#stop{width:100%}
+</style>
+<h1>Elektor Robot</h1>
+<p id="state" role="status">Connecting…</p>
+<dl>
+<dt>Tilt</dt><dd id="tilt">—</dd>
+<dt>Motor supply at startup</dt><dd id="voltage">—</dd>
+<dt>Front sensor</dt><dd id="obstacle">—</dd>
+</dl>
+<section class="drive-pad" aria-label="Driving controls">
+<button type="button" data-direction="F" disabled>↑ Forward</button>
+<button type="button" data-direction="L" disabled>← Left</button>
+<button type="button" data-direction="B" disabled>↓ Backward</button>
+<button type="button" data-direction="R" disabled>→ Right</button>
+</section>
+<p>Hold an arrow to move. Release to slow down and keep balancing.</p>
+<button type="button" id="stop" disabled>STOP MOTORS</button>
+<p id="message" role="status">Waiting for robot status.</p>
+<script>
+'use strict';
+let token = '';
+let sequence = 0;
+let snapshot = null;
+let held = null;
+let stopping = false;
+const state = document.getElementById('state');
+const message = document.getElementById('message');
+const stop = document.getElementById('stop');
+const buttons = [...document.querySelectorAll('[data-direction]')];
+
+function canDrive(direction) {
+    return !stopping && snapshot?.fresh && snapshot.running && !snapshot.fault &&
+        !(direction === 'F' && snapshot.forward_blocked);
+}
+
+function updateControls() {
+    for (const button of buttons) {
+        button.disabled = !canDrive(button.dataset.direction);
+    }
+    stop.disabled = !token || stopping || Boolean(snapshot?.stopped);
+}
+
+async function request(path, body, timeout = 900) {
+    const headers = {'X-Robot-Token': token};
+    if (path === '/command' && body !== 'S') {
+        headers['X-Robot-Sequence'] = String(++sequence);
+    }
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), timeout);
+    try {
+        const response = await fetch(path, {
+            method: 'POST', headers, body, cache: 'no-store', signal: abort.signal
+        });
+        if (!response.ok) throw new Error(await response.text());
+        return response;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function release() {
+    if (!held) return;
+    const press = held;
+    held = null;
+    clearTimeout(press.timer);
+    press.button.classList.remove('holding');
+    request('/command', 'N', 300).catch(() => {});
+}
+
+async function renew(press) {
+    if (held !== press) return;
+    if (document.hidden || !canDrive(press.direction)) {
+        release();
+        return;
+    }
+    try {
+        await request('/command', press.direction, 300);
+        if (held === press) {
+            press.timer = setTimeout(() => renew(press), 120);
+        }
+    } catch (error) {
+        if (held === press) {
+            message.textContent = error.message;
+            release();
+        }
+    }
+}
+
+async function startHold(button, input, identifier) {
+    const direction = button.dataset.direction;
+    if (held || !canDrive(direction)) return;
+    const press = {button, direction, input, identifier, timer: 0};
+    held = press;
+    button.classList.add('holding');
+    message.textContent = '';
+    try {
+        // Clear a previous hold even if its release was lost during a disconnect.
+        await request('/command', 'N', 300);
+        await renew(press);
+    } catch (error) {
+        if (held === press) {
+            message.textContent = error.message;
+            release();
+        }
+    }
+}
+
+function releasePointer(event) {
+    if (held?.input === 'pointer' && held.identifier === event.pointerId) release();
+}
+
+function releaseTouch(event) {
+    if (held?.input === 'touch' &&
+        Array.from(event.changedTouches).some(touch => touch.identifier === held.identifier)) {
+        release();
+    }
+}
+
+for (const button of buttons) {
+    button.addEventListener('pointerdown', event => {
+        if (event.pointerType === 'touch' || event.button !== 0 || held || !canDrive(button.dataset.direction)) return;
+        event.preventDefault();
+        button.setPointerCapture(event.pointerId);
+        return startHold(button, 'pointer', event.pointerId);
+    });
+    button.addEventListener('touchstart', event => {
+        // Keep Safari from using the hold to select text or open its callout.
+        event.preventDefault();
+        const touch = event.changedTouches[0];
+        if (touch) return startHold(button, 'touch', touch.identifier);
+    }, {passive: false});
+    button.addEventListener('selectstart', event => event.preventDefault());
+    button.addEventListener('lostpointercapture', releasePointer);
+    button.addEventListener('contextmenu', event => {
+        event.preventDefault();
+        if (held?.button === button) release();
+    });
+}
+window.addEventListener('pointerup', releasePointer);
+window.addEventListener('pointercancel', releasePointer);
+window.addEventListener('touchend', releaseTouch, true);
+window.addEventListener('touchcancel', releaseTouch, true);
+window.addEventListener('blur', release);
+window.addEventListener('pagehide', release);
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) release();
+});
+document.addEventListener('selectionchange', () => {
+    if (held && window.getSelection()?.type === 'Range') release();
+});
+
+stop.addEventListener('click', async () => {
+    stopping = true;
+    release();
+    updateControls();
+    try {
+        await request('/command', 'S');
+        message.textContent = 'Motor stop requested.';
+    } catch (error) {
+        stopping = false;
+        message.textContent = error.message;
+        updateControls();
+    }
+});
+
+async function poll() {
+    if (!document.hidden) {
+        try {
+            const response = await request('/poll');
+            snapshot = await response.json();
+            if (held && (snapshot.release_required || !canDrive(held.direction))) release();
+            if (!snapshot.fresh) state.textContent = 'Waiting for balance readings';
+            else if (snapshot.fault) state.textContent = 'Motor stop error — cut power';
+            else if (snapshot.stopped) state.textContent = 'Motors stopped — reset to resume';
+            else state.textContent = 'Balancing';
+
+            const show = snapshot.fresh && snapshot.running;
+            document.getElementById('tilt').textContent =
+                show ? snapshot.tilt.toFixed(2) + '°' : '—';
+            document.getElementById('voltage').textContent =
+                show && snapshot.startup_voltage > 0 ? snapshot.startup_voltage.toFixed(2) + ' V' : '—';
+            document.getElementById('obstacle').textContent =
+                show ? (snapshot.forward_blocked ? 'Forward blocked' : 'Clear') : '—';
+        } catch (error) {
+            snapshot = null;
+            release();
+            state.textContent = 'Connection lost';
+        }
+        updateControls();
+    }
+    setTimeout(poll, 300);
+}
+
+async function initialise() {
+    try {
+        const response = await fetch('/session', {headers: {'X-Robot-Page': '1'}, cache: 'no-store'});
+        if (!response.ok) throw new Error('Cannot open control session');
+        token = await response.text();
+        message.textContent = '';
+        poll();
+    } catch (error) {
+        state.textContent = 'Cannot connect';
+        message.textContent = 'Reconnect to Elektor-Robot and reload.';
+    }
+}
+
+initialise();
+</script>
+</html>

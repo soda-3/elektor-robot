@@ -6,6 +6,7 @@ idf_component_register(
         nvs_flash
         robot_hardware
         robot_control
+        robot_remote
         esp_app_format
         esp_timer
         freertos
