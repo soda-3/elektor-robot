@@ -1,14 +1,34 @@
 # Elektor Robot
 
-C++ firmware for the Elektor Mini-Wheelie self-balancing robot, built with ESP-IDF on an ESP32-S3.
+C++ firmware for the Elektor Mini-Wheelie on the ESP32-S3. The robot balances automatically and accepts drive commands from a phone over its own Wi-Fi network or from a USB serial monitor.
 
-The firmware uses the MPU6050 Digital Motion Processor (DMP), an angle PID, and signed motor PWM for balancing. It also includes USB serial drive controls and startup hardware checks.
+**Balancing starts automatically after calibration and DMP setup.** For bench work, secure the chassis with both wheels clear of the surface. USB alone can power the wheels on this robot. Disconnect USB and switch off the battery to remove power completely.
 
-## Current status
+## Phone controls
 
-The Elektor DMP baseline is implemented. Local checks passed for calibration, FIFO handling, PID calculations, and motor commands. The ESP-IDF build and powered testing of this baseline are pending.
+1. Wait for the LCD to show the Wi-Fi network. Join **Elektor-Robot** from one phone. Stay connected if the phone reports that the network has no internet access.
+2. For the password, open the USB serial monitor at 115200 baud and look for `AP password` during startup. The ESP32 generates the password once and stores it in nonvolatile storage (NVS). Redact it before sharing logs.
+3. Open [the local dashboard](http://192.168.4.1) in the phone browser. Use the AP address printed at startup if it differs.
+4. Hold one arrow to drive or turn. Release it to return to neutral balance. The wheels may continue moving while the robot slows down.
 
-**Balancing starts automatically after DMP setup.** Secure the robot with both wheels clear of the floor before flashing, resetting, or powering it on. Use the battery switch to stop a powered test and disconnect USB if it is also supplying power.
+The phone renews a held command. The robot requests neutral when the Wi-Fi client disconnects or a held command goes 450 ms without renewal. Press **STOP MOTORS** to disable both motors. Support the robot first because it will lose balance. Reset the ESP32 to resume.
+
+### Dashboard and LCD
+
+| Reading | Meaning |
+| --- | --- |
+| Tilt | DMP pitch relative to the calibrated 178° upright target |
+| Motor supply | INA219 reading updated about once a second. With USB alone the reading may be around 4.7 V. |
+| Front distance | Latest ultrasonic reading in centimetres, displayed to one decimal place |
+| Forward drive | Whether the controller currently permits a forward command |
+
+The dashboard polls about every 300 ms. A dash means the reading is unavailable. The LCD displays motor supply, Wi-Fi connection and robot state. Voltage is informational. The firmware does not estimate battery percentage or enforce a low-voltage cutoff.
+
+### Front obstacle detection
+
+The robot cancels forward drive at **50 cm or closer**. After a block, it allows forward drive again at **60 cm or farther**. Between those thresholds it keeps its previous state. Release and press Forward again after an obstacle clears.
+
+The sensor faces forward. The robot still needs space to slow down, and balance corrections can move it toward an obstacle. Reverse has no distance protection. If a measurement fails or is at least 500 ms old, the phone clears the distance. A failed measurement leaves the previous drive permission in effect. Treat an unavailable distance as unknown clearance.
 
 ## Hardware
 
@@ -33,8 +53,6 @@ Manual measurements over five wheel revolutions produced:
 - Right wheel: 6,598 counts, or 1,319.6 counts per revolution.
 - Left wheel: 6,585 counts, or 1,317.0 counts per revolution.
 
-The selected value is consistent with these measurements. Encoder counts and wheel speed are available in the firmware components for future motion control. The balance loop uses DMP pitch.
-
 ## Development setup
 
 The development workflow uses VS Code Remote SSH to an Ubuntu workstation, with the project opened in a Dev Container.
@@ -52,41 +70,25 @@ The current Dev Container configuration requires `/dev/ttyUSB0` to exist before 
 
 ## Build, flash, and monitor
 
-Run these commands inside the Dev Container, from the project directory.
-
-If the ESP-IDF environment is not already active:
-
-```bash
-source /opt/esp/idf/export.sh
-```
-
-Build:
+Run these commands in the Dev Container from `/workspaces/elektor-robot`. If ESP-IDF is inactive, run `source /opt/esp/idf/export.sh` first. The component manager resolves LVGL and its ESP-IDF port using `dependencies.lock`. The first build may require network access.
 
 ```bash
 idf.py build
 ```
 
-For the existing offline configuration with cached components, run the build with the component manager disabled.
-
-```bash
-IDF_COMPONENT_MANAGER=0 idf.py build
-```
-
-With both wheels raised, flash and open the serial monitor. Apply the same environment prefix when using the offline configuration.
+With both wheels raised and the battery switched off, flash the firmware and open the monitor.
 
 ```bash
 idf.py -p /dev/ttyUSB0 flash monitor
 ```
 
-Exit the monitor with **Ctrl+]**.
-
-Reset the ESP32 from the monitor with **Ctrl+T**, then **Ctrl+R**.
+Exit with **Ctrl+]**. To reset from the monitor, press **Ctrl+T**, then **Ctrl+R**.
 
 ## Startup and calibration
 
-Startup configures the motors, checks the MPU6050 identity, and reports the motor-supply voltage when the INA219 is available. The voltage reading is informational. The LCD initializes at startup, and the calibration and startup messages appear in the USB serial monitor.
+During the ten-second startup selection window, press **M** for motor calibration when encoders are available or **R** to repeat saved IMU calibration. Otherwise the firmware loads saved calibration and starts balancing. An uncalibrated IMU requires the following steps.
 
-On first boot with this baseline, the firmware waits for calibration. When offsets are already saved, it allows ten seconds to press **R** to recalibrate before loading them and starting balance.
+### IMU calibration
 
 1. Leave the motor battery off and keep both wheels clear. Position the robot so the IMU sits horizontal with its **Z axis pointing up**. Elektor recommends letting the sensor warm up for 5–10 minutes.
 2. Keep the robot still and press **C** in the serial monitor. The quick PI pass prints sets of six numbers on lines beginning with `Quick offsets`.
@@ -95,6 +97,19 @@ On first boot with this baseline, the firmware waits for calibration. When offse
 5. Wait for `Selected IMU offsets: SAVED`. The firmware writes the selected values into the MPU6050 before enabling the DMP. Subsequent boots load the same values from flash.
 
 Calibration targets zero on the three gyro axes and **(0, 0, +1 g)** on the accelerometer. It uses 100 kHz I2C. The firmware then switches to 400 kHz I2C and resets the MPU6050 before configuring the DMP.
+
+### Motor calibration
+
+Secure the robot with both wheels raised. Select **M** during startup, then turn on motor power. Enter one command per line in the serial monitor. PWM magnitudes use a 0–255 scale.
+
+| Command | Purpose |
+| --- | --- |
+| `L 65` or `R 65` | Test whether one wheel starts. Use a negative value for reverse. |
+| `R 65 50` | Start the right wheel at 65 and check whether it keeps turning at 50. This test does not save a separate holding value. |
+| `C 255 255` | Compare both wheels. Use the steady counts per second to compare speed. |
+| `W 65 255 255` | Save a minimum of 65 and equal wheel factors. These are the tested robot's settings. |
+| `S` | Cancel the current calibration run |
+| `Q` | Exit calibration with motors off. Switch off the battery and reset to return to normal startup. |
 
 ## Balance and drive
 
@@ -106,21 +121,28 @@ Calibration targets zero on the three gyro axes and **(0, 0, +1 g)** on the acce
 | **R** | Turn right after startup |
 | **N** | Return to upright balance |
 
-A direction stays selected until another command is sent. **N** requests upright balance and keeps the controller active. Use the physical power controls to stop.
+Serial commands stay active until replaced or cancelled. Send **N** to return to neutral. The phone uses hold-to-drive controls.
 
-GPIO6 signals new MotionApps 2.0 packets. The controller reads the FIFO in order and checks the **10 ms** PID interval while waiting for data. It uses **180°** as the upright pitch target, shifts it by **±2°** for forward and backward motion, and adjusts one wheel by **40 PWM counts** for turning. Motor PWM runs at **1 kHz** with **8-bit** resolution.
+GPIO 6 signals new MPU6050 MotionApps 2.0 packets. The balance loop runs on core 1 with a 10 ms PID interval and gains Kp = 22, Ki = 40 and Kd = 2. The motors use 1 kHz, 8-bit PWM. Core 0 handles the ultrasonic and live status tasks.
 
-The controller continues using the last pitch after a failed IMU transfer and resets the FIFO on overflow. A failed motor write is retried on the next update. The control loop runs on core 1 with a 1 ms FreeRTOS tick. Core 1's idle-task watchdog is disabled for continuous polling. Core 0's idle-task watchdog stays enabled.
+| Command | Controller behavior |
+| --- | --- |
+| Neutral | Target 178°. Every 50 ms the average wheel speed adjusts the target by −0.02° per RPM, limited to ±1°. |
+| Forward / Reverse | Fixed targets of 179° and 177°. Holding a direction can increase speed. |
+| Phone Left / Right | Start at the neutral angle and apply opposite 40-count steering adjustments before the calibrated motor minimum. |
+
+The firmware uses the last pitch after a failed IMU read and resets the FIFO on overflow. There is no automatic fall shutdown. Keep the physical power controls accessible.
 
 ## Project structure
 
-```text
-main/                       ESP-IDF application entry point
-components/robot_app/       Startup, calibration, and USB serial controls
-components/robot_hardware/ Board pins, sensor interfaces, motors, and display
-components/robot_control/  Balance PID and wheel-speed calculations
-.devcontainer/             Container configuration
-```
+| Path | Purpose |
+| --- | --- |
+| `main/` | ESP-IDF entry point |
+| `components/robot_app/` | Startup, calibration, drive commands and background tasks |
+| `components/robot_hardware/` | Board pins, sensors, motors and LCD |
+| `components/robot_control/` | Balance PID, steering and wheel-speed estimation |
+| `components/robot_remote/` | Wi-Fi access point, HTTP endpoints and embedded phone dashboard |
+| `.devcontainer/` | VS Code container configuration |
 
 ## Configuration and versioning
 
@@ -133,17 +155,11 @@ The configured firmware version remains `0.1.0`.
 
 Build output, downloaded managed components, and original firmware backups are excluded from Git. Keep the original firmware backup separately.
 
-## Next milestones
+## Validation
 
-- Build, flash, and validate the Elektor balance baseline on the robot.
-- Encoder feedback integration into motion control.
-- Runtime battery monitoring, fall detection, and sensor fault handling.
-- Local Wi-Fi phone control with authentication and connection-loss handling.
-- Ultrasonic obstacle protection during manual driving.
-- LCD operating status for battery, connection, and robot state.
-- Integration testing and documentation.
+The robot has completed unsupported balance and phone driving tests. Live voltage and LCD status were verified on the robot. To check the front distance display after flashing, support the robot with both wheels raised and move a flat target in front of the sensor. Start at 70 cm, move to 45 cm, then 55 cm, then back to 70 cm. Expect Allowed, Blocked, Blocked, then Allowed. Compare the displayed distance with a ruler measured from the sensor face.
 
-Autonomous navigation and wander mode are outside the project scope.
+Forward and reverse speed regulation remains future work.
 
 ## License
 

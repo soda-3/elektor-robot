@@ -19,6 +19,8 @@ namespace robot_remote
     char read_command();
     void block_phone_forward();
     bool client_connected();
+    // A zero reading marks the front range as unavailable.
+    void update_front_distance(float distance_cm);
     void update_supply_voltage(float volts);
     bool read_status(Status& status);
     void update_status(const Status& status);

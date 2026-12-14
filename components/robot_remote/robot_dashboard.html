@@ -23,7 +23,8 @@ p{line-height:1.5;font-size:16px}#message{min-height:3em}small{color:#cbd5e1}
 <dl>
 <dt>Tilt</dt><dd id="tilt">—</dd>
 <dt>Motor supply</dt><dd id="voltage">—</dd>
-<dt>Front sensor</dt><dd id="obstacle">—</dd>
+<dt>Front distance</dt><dd id="distance">—</dd>
+<dt>Forward drive</dt><dd id="obstacle">—</dd>
 </dl>
 <section class="drive-pad" aria-label="Driving controls">
 <button type="button" data-direction="F" disabled>↑ Forward</button>
@@ -197,12 +198,14 @@ async function poll() {
                 show ? snapshot.tilt.toFixed(2) + '°' : '—';
             document.getElementById('voltage').textContent =
                 snapshot.supply_voltage > 0 ? snapshot.supply_voltage.toFixed(2) + ' V' : '—';
+            document.getElementById('distance').textContent =
+                snapshot.distance_cm > 0 ? snapshot.distance_cm.toFixed(1) + ' cm' : '—';
             document.getElementById('obstacle').textContent =
-                show ? (snapshot.forward_blocked ? 'Forward blocked' : 'Clear') : '—';
+                show ? (snapshot.forward_blocked ? 'Blocked' : 'Allowed') : '—';
         } catch (error) {
             snapshot = null;
             release();
-            for (const id of ['tilt', 'voltage', 'obstacle'])
+            for (const id of ['tilt', 'voltage', 'distance', 'obstacle'])
                 document.getElementById(id).textContent = '—';
             state.textContent = 'Connection lost';
         }

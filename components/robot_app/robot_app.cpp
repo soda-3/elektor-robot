@@ -68,10 +68,12 @@ namespace robot_app
                 float distance_cm = 0.0f;
                 if (robot_hardware::read_distance_cm(distance_cm) != ESP_OK)
                 {
+                    robot_remote::update_front_distance(0.0f);
                     vTaskDelay(1);
                     continue;
                 }
 
+                robot_remote::update_front_distance(distance_cm);
                 const bool obstacle = blocked ? distance_cm < clear_distance_cm
                                               : distance_cm <= stop_distance_cm;
                 if (obstacle != blocked)

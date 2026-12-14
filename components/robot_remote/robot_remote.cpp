@@ -46,6 +46,9 @@ namespace robot_remote
         uint32_t last_sequence = 0;
         int64_t motion_us = 0;
         bool wifi_connected = false;
+        constexpr int64_t distance_timeout_us = 500000;
+        float front_distance_cm = 0.0f;
+        int64_t distance_us = 0;
         float supply_voltage = 0.0f;
         int64_t voltage_us = 0;
         Status latest_status = {};
@@ -151,16 +154,18 @@ namespace robot_remote
             const bool fresh = status_fresh(now);
             const bool release = release_required;
             const Status snapshot = latest_status;
+            const float distance_cm = now - distance_us < distance_timeout_us ? front_distance_cm : 0.0f;
             const float volts = now - voltage_us < 2500000 ? supply_voltage : 0.0f;
             portEXIT_CRITICAL(&shared_lock);
             char body[256];
             std::snprintf(body, sizeof(body),
                 "{\"fresh\":%s,\"release_required\":%s,\"running\":%s,\"stopped\":%s,"
-                "\"fault\":%s,\"forward_blocked\":%s,\"tilt\":%.2f,\"supply_voltage\":%.2f}",
+                "\"fault\":%s,\"forward_blocked\":%s,\"tilt\":%.2f,\"supply_voltage\":%.2f,"
+                "\"distance_cm\":%.1f}",
                 fresh ? "true" : "false", release ? "true" : "false",
                 snapshot.running ? "true" : "false", snapshot.stopped ? "true" : "false",
                 snapshot.fault ? "true" : "false", snapshot.forward_blocked ? "true" : "false",
-                snapshot.tilt_deg, volts);
+                snapshot.tilt_deg, volts, distance_cm);
             httpd_resp_set_type(request, "application/json");
             return reply(request, "200 OK", body);
         }
@@ -397,6 +402,15 @@ namespace robot_remote
         const bool connected = wifi_connected;
         portEXIT_CRITICAL(&shared_lock);
         return connected;
+    }
+
+    void update_front_distance(float distance_cm)
+    {
+        const int64_t now = esp_timer_get_time();
+        portENTER_CRITICAL(&shared_lock);
+        front_distance_cm = distance_cm;
+        distance_us = now;
+        portEXIT_CRITICAL(&shared_lock);
     }
 
     void update_supply_voltage(float volts)
