@@ -205,8 +205,58 @@ namespace robot_app
             }
         }
 
-        void run_balance(const robot_control::MotorCalibration& calibration, bool dashboard_ready,
-                         float startup_voltage)
+        struct MonitorConfig
+        {
+            bool voltage_ready;
+            bool wifi_ready;
+            bool dashboard_ready;
+        };
+
+        void monitor_status(void* context)
+        {
+            const auto config = *static_cast<const MonitorConfig*>(context);
+            float volts = 0.0f;
+            int64_t next_read_us = 0;
+            while (true)
+            {
+                const int64_t now = esp_timer_get_time();
+                if (config.voltage_ready && now >= next_read_us)
+                {
+                    // Keep this optional transaction short on the shared IMU bus.
+                    if (robot_hardware::read_supply_voltage(volts, 5) != ESP_OK)
+                        volts = 0.0f;
+                    robot_remote::update_supply_voltage(volts);
+                    next_read_us = now + 1000000;
+                }
+
+                robot_remote::Status status{};
+                const bool fresh = robot_remote::read_status(status);
+                const char* state = "Waiting for IMU";
+                if (status.fault) state = "Stop failed - cut power";
+                else if (status.stopped) state = "Motors off - reset to resume";
+                else if (fresh && status.running)
+                {
+                    switch (std::toupper(static_cast<unsigned char>(drive_trace.load())))
+                    {
+                        case 'F': state = "Driving forward"; break;
+                        case 'B': state = "Reversing"; break;
+                        case 'L': state = "Turning left"; break;
+                        case 'R': state = "Turning right"; break;
+                        default: state = status.forward_blocked ? "Balancing - forward blocked" : "Balancing";
+                    }
+                }
+                const char* wifi = "Unavailable";
+                if (config.wifi_ready)
+                {
+                    if (!config.dashboard_ready) wifi = "Dashboard unavailable";
+                    else wifi = robot_remote::client_connected() ? "Connected" : "Elektor-Robot - waiting";
+                }
+                robot_hardware::show_status(state, wifi, volts);
+                vTaskDelay(pdMS_TO_TICKS(200));
+            }
+        }
+
+        void run_balance(const robot_control::MotorCalibration& calibration, bool dashboard_ready)
         {
             using robot_control::DriveDirection;
             constexpr int64_t pid_period_ms = 10;
@@ -292,19 +342,17 @@ namespace robot_app
                                 if (direction == DriveDirection::Left || direction == DriveDirection::Right)
                                     target = robot_control::drive_target(DriveDirection::Neutral, target);
                             }
-
-                            if (last_pitch_ms >= 0 && now_ms - last_pitch_ms <= maximum_status_pitch_age_ms &&
-                                now_ms - last_status_ms >= dashboard_status_period_ms)
-                            {
-                                robot_remote::Status status{};
-                                status.running = true;
-                                status.forward_blocked = forward_blocked.load();
-                                status.tilt_deg = static_cast<float>(
-                                    latest_pitch - robot_control::drive_target(DriveDirection::Neutral, target));
-                                status.startup_voltage = startup_voltage;
-                                robot_remote::update_status(status);
-                                last_status_ms = now_ms;
-                            }
+                        }
+                        if (last_pitch_ms >= 0 && now_ms - last_pitch_ms <= maximum_status_pitch_age_ms &&
+                            now_ms - last_status_ms >= dashboard_status_period_ms)
+                        {
+                            robot_remote::Status status{};
+                            status.running = true;
+                            status.forward_blocked = forward_blocked.load();
+                            status.tilt_deg = static_cast<float>(
+                                latest_pitch - robot_control::drive_target(DriveDirection::Neutral, target));
+                            robot_remote::update_status(status);
+                            last_status_ms = now_ms;
                         }
                         if (direction != DriveDirection::Neutral)
                         {
@@ -352,7 +400,7 @@ namespace robot_app
                 const esp_err_t imu_result = robot_hardware::read_imu_dmp_pitch(latest_pitch, more_packets);
                 if (imu_result == ESP_ERR_INVALID_SIZE)
                     robot_hardware::reset_imu_dmp_fifo();
-                else if (dashboard_ready && imu_result == ESP_OK)
+                else if (imu_result == ESP_OK)
                     last_pitch_ms = esp_timer_get_time() / 1000;
             }
         }
@@ -385,6 +433,7 @@ namespace robot_app
         result = robot_hardware::init_i2c();
         if (result != ESP_OK)
         {
+            robot_hardware::show_status("I2C setup failed", "Offline", 0.0f);
             ESP_LOGE("robot_app", "POST failed: I2C setup (%s)",
                      esp_err_to_name(result));
             return;
@@ -394,6 +443,7 @@ namespace robot_app
         result = robot_hardware::init_imu();
         if (result != ESP_OK)
         {
+            robot_hardware::show_status("IMU setup failed", "Offline", 0.0f);
             ESP_LOGE("robot_app", "POST failed: IMU setup (%s)",
                      esp_err_to_name(result));
             return;
@@ -402,6 +452,7 @@ namespace robot_app
 
         float supply_voltage = 0.0f;
         result = robot_hardware::init_voltage_monitor();
+        const bool voltage_ready = result == ESP_OK;
         if (result == ESP_OK)
         {
             result = robot_hardware::read_supply_voltage(supply_voltage);
@@ -411,10 +462,12 @@ namespace robot_app
         if (result != ESP_OK)
             ESP_LOGW("robot_app", "Voltage monitor unavailable (%s)", esp_err_to_name(result));
 
+        robot_hardware::show_status("Startup - motors off", "Starting", supply_voltage);
         const int serial_flags = ::fcntl(STDIN_FILENO, F_GETFL);
         if (serial_flags < 0 ||
             ::fcntl(STDIN_FILENO, F_SETFL, serial_flags | O_NONBLOCK) < 0)
         {
+            robot_hardware::show_status("Serial input setup failed", "Offline", 0.0f);
             ESP_LOGE("robot_app", "Serial input setup failed; motors remain disabled");
             return;
         }
@@ -422,22 +475,28 @@ namespace robot_app
         const char mode = startup_selection(encoders_ready, robot_hardware::has_imu_offset_calibration());
         if (mode == 'M')
         {
+            robot_hardware::show_status("Motor calibration", "Offline", 0.0f);
             run_motor_calibration();
+            robot_hardware::show_status("Calibration ended - reset", "Offline", 0.0f);
             ::fcntl(STDIN_FILENO, F_SETFL, serial_flags);
             return;
         }
 
+        if (mode == 'R' || !robot_hardware::has_imu_offset_calibration())
+            robot_hardware::show_status("IMU calibration - see USB", "Offline", 0.0f);
         result = prepare_imu_calibration(mode == 'R');
         if (result != ESP_OK)
         {
             ::fcntl(STDIN_FILENO, F_SETFL, serial_flags);
+            robot_hardware::show_status("IMU calibration failed", "Offline", 0.0f);
             ESP_LOGE("robot_app", "IMU calibration stopped (%s); motors remain disabled",
                      esp_err_to_name(result));
             return;
         }
 
         esp_err_t remote_result = robot_remote::init_wifi_ap();
-        if (remote_result == ESP_OK) remote_result = robot_remote::start_dashboard();
+        const bool wifi_ready = remote_result == ESP_OK;
+        if (wifi_ready) remote_result = robot_remote::start_dashboard();
         if (remote_result != ESP_OK)
             ESP_LOGW("robot_app", "Wi-Fi dashboard unavailable (%s)", esp_err_to_name(remote_result));
 
@@ -445,6 +504,7 @@ namespace robot_app
         if (result != ESP_OK)
         {
             ::fcntl(STDIN_FILENO, F_SETFL, serial_flags);
+            robot_hardware::show_status("DMP startup failed", "Offline", 0.0f);
             ESP_LOGE("robot_app", "DMP startup failed (%s); motors remain disabled", esp_err_to_name(result));
             return;
         }
@@ -464,6 +524,15 @@ namespace robot_app
             ESP_LOGW("robot_app", "Ultrasonic task unavailable; forward drive blocked");
         }
 
-        run_balance(calibration, remote_result == ESP_OK, supply_voltage);
+        // This task outlives app_main after a dashboard stop.
+        static MonitorConfig monitor{voltage_ready, wifi_ready, remote_result == ESP_OK};
+        if (xTaskCreatePinnedToCore(monitor_status, "robot_status", 4096,
+                                    &monitor, tskIDLE_PRIORITY + 1,
+                                    nullptr, 0) != pdPASS)
+        {
+            robot_hardware::show_status("Status unavailable", "Unknown", 0.0f);
+            ESP_LOGW("robot_app", "Live status task unavailable");
+        }
+        run_balance(calibration, remote_result == ESP_OK);
     }
 }

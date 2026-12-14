@@ -30,6 +30,24 @@ namespace robot_hardware
         struct LogEntry { char text[256]; };
 
         lv_display_t* display = nullptr;
+        lv_obj_t* dashboard = nullptr;
+        lv_obj_t* state_label = nullptr;
+        lv_obj_t* wifi_label = nullptr;
+        lv_obj_t* voltage_label = nullptr;
+        bool dashboard_ready = false;
+
+        lv_obj_t* make_label(lv_obj_t* screen, int x, int y, uint32_t colour, const char* text)
+        {
+            lv_obj_t* label = lv_label_create(screen);
+            if (label)
+            {
+                lv_obj_set_pos(label, x, y);
+                lv_obj_set_style_text_color(label, lv_color_hex(colour), 0);
+                lv_label_set_text(label, text);
+            }
+            return label;
+        }
+
         lv_obj_t* log_label = nullptr;
         QueueHandle_t log_queue = nullptr;
         bool init_attempted = false;
@@ -159,6 +177,7 @@ namespace robot_hardware
         ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), tag, "LCD activation failed");
 
         port.task_priority = 1;
+        port.task_affinity = 0;
         port.task_max_sleep_ms = 50;
         ESP_RETURN_ON_ERROR(lvgl_port_init(&port), tag, "LVGL setup failed");
         cfg.io_handle = panel_io;
@@ -191,10 +210,41 @@ namespace robot_hardware
             lv_label_set_long_mode(log_label, LV_LABEL_LONG_WRAP);
             lv_label_set_text(log_label, "");
         }
+        dashboard = lv_obj_create(screen);
+        if (dashboard)
+        {
+            lv_obj_remove_style_all(dashboard);
+            lv_obj_set_size(dashboard, robot_board::display_width, robot_board::display_height);
+            lv_obj_remove_flag(dashboard, LV_OBJ_FLAG_SCROLLABLE);
+            make_label(dashboard, 16, 14, 0x8ab4ff, "ELEKTOR ROBOT");
+            make_label(dashboard, 16, 55, 0xaabaca, "Motor supply");
+            voltage_label = make_label(dashboard, 16, 77, 0xffffff, "--");
+            make_label(dashboard, 16, 119, 0xaabaca, "Wi-Fi");
+            wifi_label = make_label(dashboard, 16, 141, 0xffffff, "Starting");
+            make_label(dashboard, 16, 181, 0xaabaca, "Robot");
+            state_label = make_label(dashboard, 16, 203, 0x70e4b0, "Starting");
+        }
         lvgl_port_unlock();
+        ESP_RETURN_ON_FALSE(state_label && wifi_label && voltage_label, ESP_ERR_NO_MEM, tag, "Dashboard allocation failed");
         ESP_RETURN_ON_FALSE(log_label, ESP_ERR_NO_MEM, tag, "Text allocation failed");
         ESP_RETURN_ON_ERROR(gpio_set_level(backlight, 1), tag, "Backlight activation failed");
+        dashboard_ready = true;
         return ESP_OK;
+    }
+
+    void show_status(const char* state, const char* wifi, float supply_voltage)
+    {
+        if (!dashboard_ready || !lvgl_port_lock(20)) return;
+        char volts[24] = "--";
+        if (supply_voltage > 0.0f)
+            std::snprintf(volts, sizeof(volts), "%.2f V", supply_voltage);
+        if (std::strcmp(lv_label_get_text(voltage_label), volts))
+            lv_label_set_text(voltage_label, volts);
+        if (std::strcmp(lv_label_get_text(wifi_label), wifi))
+            lv_label_set_text(wifi_label, wifi);
+        if (std::strcmp(lv_label_get_text(state_label), state))
+            lv_label_set_text(state_label, state);
+        lvgl_port_unlock();
     }
 
     esp_err_t enable_display_logging()
@@ -203,6 +253,11 @@ namespace robot_hardware
         ESP_RETURN_ON_FALSE(lvgl_port_lock(1000), ESP_ERR_TIMEOUT, tag, "Log setup lock failed");
         log_queue = xQueueCreate(queue_depth, sizeof(LogEntry));
         lv_timer_t* timer = log_queue ? lv_timer_create(update_logs, 50, nullptr) : nullptr;
+        if (timer)
+        {
+            if (dashboard) lv_obj_add_flag(dashboard, LV_OBJ_FLAG_HIDDEN);
+            dashboard_ready = false;
+        }
         lvgl_port_unlock();
         if (!timer)
         {

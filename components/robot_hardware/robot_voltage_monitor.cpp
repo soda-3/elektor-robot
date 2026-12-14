@@ -32,7 +32,7 @@ namespace robot_hardware
             bus, &config, &voltage_monitor_handle);
     }
 
-    esp_err_t read_supply_voltage(float& voltage)
+    esp_err_t read_supply_voltage(float& voltage, int timeout_ms)
     {
         if (voltage_monitor_handle == nullptr)
         {
@@ -46,7 +46,7 @@ namespace robot_hardware
             voltage_monitor_handle,
             &register_address, 1,
             data, 2,
-            100
+            timeout_ms
         );
 
         if (result != ESP_OK)

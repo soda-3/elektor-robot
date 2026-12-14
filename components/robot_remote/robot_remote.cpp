@@ -45,6 +45,9 @@ namespace robot_remote
         bool stop_pending = false;
         uint32_t last_sequence = 0;
         int64_t motion_us = 0;
+        bool wifi_connected = false;
+        float supply_voltage = 0.0f;
+        int64_t voltage_us = 0;
         Status latest_status = {};
         int64_t status_us = 0;
         bool status_valid = false;
@@ -148,15 +151,16 @@ namespace robot_remote
             const bool fresh = status_fresh(now);
             const bool release = release_required;
             const Status snapshot = latest_status;
+            const float volts = now - voltage_us < 2500000 ? supply_voltage : 0.0f;
             portEXIT_CRITICAL(&shared_lock);
             char body[256];
             std::snprintf(body, sizeof(body),
                 "{\"fresh\":%s,\"release_required\":%s,\"running\":%s,\"stopped\":%s,"
-                "\"fault\":%s,\"forward_blocked\":%s,\"tilt\":%.2f,\"startup_voltage\":%.2f}",
+                "\"fault\":%s,\"forward_blocked\":%s,\"tilt\":%.2f,\"supply_voltage\":%.2f}",
                 fresh ? "true" : "false", release ? "true" : "false",
                 snapshot.running ? "true" : "false", snapshot.stopped ? "true" : "false",
                 snapshot.fault ? "true" : "false", snapshot.forward_blocked ? "true" : "false",
-                snapshot.tilt_deg, snapshot.startup_voltage);
+                snapshot.tilt_deg, volts);
             httpd_resp_set_type(request, "application/json");
             return reply(request, "200 OK", body);
         }
@@ -251,10 +255,16 @@ namespace robot_remote
         void wifi_event(void*, esp_event_base_t, int32_t event_id, void*)
         {
             if (event_id == WIFI_EVENT_AP_STACONNECTED)
+            {
+                portENTER_CRITICAL(&shared_lock);
+                wifi_connected = true;
+                portEXIT_CRITICAL(&shared_lock);
                 ESP_LOGI(tag, "Wi-Fi client connected");
+            }
             else if (event_id == WIFI_EVENT_AP_STADISCONNECTED)
             {
                 portENTER_CRITICAL(&shared_lock);
+                wifi_connected = false;
                 if (held_direction) end_motion(true);
                 portEXIT_CRITICAL(&shared_lock);
                 ESP_LOGI(tag, "Wi-Fi client disconnected");
@@ -381,9 +391,36 @@ namespace robot_remote
         portEXIT_CRITICAL(&shared_lock);
     }
 
+    bool client_connected()
+    {
+        portENTER_CRITICAL(&shared_lock);
+        const bool connected = wifi_connected;
+        portEXIT_CRITICAL(&shared_lock);
+        return connected;
+    }
+
+    void update_supply_voltage(float volts)
+    {
+        const int64_t now = esp_timer_get_time();
+        portENTER_CRITICAL(&shared_lock);
+        supply_voltage = volts;
+        voltage_us = now;
+        portEXIT_CRITICAL(&shared_lock);
+    }
+
+    bool read_status(Status& status)
+    {
+        const int64_t now = esp_timer_get_time();
+        portENTER_CRITICAL(&shared_lock);
+        status = latest_status;
+        const bool fresh = status_fresh(now);
+        portEXIT_CRITICAL(&shared_lock);
+        return fresh;
+    }
+
     void update_status(const Status& status)
     {
-        const bool valid = std::isfinite(status.tilt_deg) && std::isfinite(status.startup_voltage);
+        const bool valid = std::isfinite(status.tilt_deg);
         const int64_t now = esp_timer_get_time();
         portENTER_CRITICAL(&shared_lock);
         latest_status = valid ? status : Status{};

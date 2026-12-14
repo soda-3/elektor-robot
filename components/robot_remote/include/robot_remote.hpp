@@ -11,7 +11,6 @@ namespace robot_remote
         bool fault = false;
         bool forward_blocked = false;
         float tilt_deg = 0.0f;
-        float startup_voltage = 0.0f;
     };
 
     esp_err_t init_wifi_ap();
@@ -19,5 +18,8 @@ namespace robot_remote
     // 'D' ends phone motion in neutral. Only 'S' requests motor shutdown.
     char read_command();
     void block_phone_forward();
+    bool client_connected();
+    void update_supply_voltage(float volts);
+    bool read_status(Status& status);
     void update_status(const Status& status);
 }

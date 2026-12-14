@@ -22,7 +22,7 @@ p{line-height:1.5;font-size:16px}#message{min-height:3em}small{color:#cbd5e1}
 <p id="state" role="status">Connecting…</p>
 <dl>
 <dt>Tilt</dt><dd id="tilt">—</dd>
-<dt>Motor supply at startup</dt><dd id="voltage">—</dd>
+<dt>Motor supply</dt><dd id="voltage">—</dd>
 <dt>Front sensor</dt><dd id="obstacle">—</dd>
 </dl>
 <section class="drive-pad" aria-label="Driving controls">
@@ -196,12 +196,14 @@ async function poll() {
             document.getElementById('tilt').textContent =
                 show ? snapshot.tilt.toFixed(2) + '°' : '—';
             document.getElementById('voltage').textContent =
-                show && snapshot.startup_voltage > 0 ? snapshot.startup_voltage.toFixed(2) + ' V' : '—';
+                snapshot.supply_voltage > 0 ? snapshot.supply_voltage.toFixed(2) + ' V' : '—';
             document.getElementById('obstacle').textContent =
                 show ? (snapshot.forward_blocked ? 'Forward blocked' : 'Clear') : '—';
         } catch (error) {
             snapshot = null;
             release();
+            for (const id of ['tilt', 'voltage', 'obstacle'])
+                document.getElementById(id).textContent = '—';
             state.textContent = 'Connection lost';
         }
         updateControls();
