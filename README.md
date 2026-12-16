@@ -1,15 +1,37 @@
 # Elektor Robot
 
-C++ firmware for the Elektor Mini-Wheelie on the ESP32-S3. The robot balances automatically and accepts drive commands from a phone over its own Wi-Fi network or from a USB serial monitor.
+C++ firmware for the Elektor Mini-Wheelie on the ESP32-S3. The robot balances automatically and accepts drive commands from a phone over home Wi-Fi, its own access point, or from a USB serial monitor.
 
-**Balancing starts automatically after calibration and DMP setup.** For bench work, secure the chassis with both wheels clear of the surface. USB alone can power the wheels on this robot. Disconnect USB and switch off the battery to remove power completely.
+**Balancing starts automatically after calibration, network startup and DMP setup.** For bench work, secure the chassis with both wheels clear of the surface. USB alone can power the wheels on this robot. Disconnect USB and switch off the battery to remove power completely.
 
 ## Phone controls
 
-1. Wait for the LCD to show the Wi-Fi network. Join **Elektor-Robot** from one phone. Stay connected if the phone reports that the network has no internet access.
-2. For the password, open the USB serial monitor at 115200 baud and look for `AP password` during startup. The ESP32 generates the password once and stores it in nonvolatile storage (NVS). Redact it before sharing logs.
-3. Open [the local dashboard](http://192.168.4.1) in the phone browser. Use the AP address printed at startup if it differs.
-4. Hold one arrow to drive or turn. Release it to return to neutral balance. The wheels may continue moving while the robot slows down.
+1. On first boot, forget any old **Elektor-Robot** entry on the phone. Scan the LCD Wi-Fi QR code to join the WPA2 access point. Stay connected even if the phone reports no internet. One device can join at a time.
+2. Open [the direct dashboard](http://192.168.4.1) or use the address on the LCD. The QR joins Wi-Fi only. A replacement phone can scan the same code after the old phone disconnects.
+3. Hold one arrow to drive or turn. Release it to return to neutral balance. Allow space for slowing down. Opening a new dashboard takes over the session and cancels the previous hold.
+
+### Wi-Fi setup
+
+Support the robot and press **STOP MOTORS** before opening **Wi-Fi settings**. Changing networks ends the session. The motors remain off until reset.
+
+- **Connect and save** selects a protected 2.4 GHz network. Scan or type the exact network name and enter its password. Join the same network on your phone and open the HTTPS address shown on the robot. A failed join returns to the AP and leaves the previous saved network intact.
+- **Forget home Wi-Fi** deletes the saved home profile and starts Elektor-Robot. If the router is unavailable, use the fallback AP to do this.
+- **Generate new Elektor password** replaces the random 16-character AP password. In AP mode, forget the old phone entry and scan the new QR. In home mode, the new QR becomes visible next time AP mode starts.
+- The home dashboard has **no login**. Anyone with network access to the robot can drive, stop motors or change Wi-Fi settings. Use a trusted LAN without isolation between the phone and robot. Do not expose the dashboard to the internet.
+
+At normal startup the network task makes one attempt with saved credentials, allowing up to ten seconds for an address. Otherwise it starts Elektor-Robot. The dashboard must start before balancing. No phone is required. If the router drops during use, the phone command returns to neutral and balancing continues. The AP stays active until reboot or a manual change. The robot does not poll for the router.
+
+### Credentials and build
+
+This version uses the original ESP-IDF single large app layout and stores Wi-Fi settings in the default NVS partition. The first boot creates a fresh Elektor password and removes the old AP password entry. IMU and motor calibration are left alone. Passwords are stored unencrypted. Anyone with a full flash dump could read them. Keep dumps and the LCD QR private. If you tried the separate encrypted partition build, this version neither imports nor wipes its old data. Set up home Wi-Fi again.
+
+The build uses OpenSSL to create a self-signed HTTPS certificate and private key in the build directory. Keep the build output and firmware binary private. The browser may warn about the certificate on home Wi-Fi. Check its SHA-256 fingerprint against this local command before trusting it. If you cannot verify it, use the direct AP on a trusted device. Rebuilding from a clean build directory generates another certificate.
+
+```bash
+openssl x509 -in build/esp-idf/robot_remote/robot_cert.pem -noout -fingerprint -sha256
+```
+
+The direct AP uses HTTP inside the password-protected wireless link. Only enter home credentials while connected directly to your robot or through a verified home HTTPS connection.
 
 The phone renews a held command. The robot requests neutral when the Wi-Fi client disconnects or a held command goes 450 ms without renewal. Press **STOP MOTORS** to disable both motors. Support the robot first because it will lose balance. Reset the ESP32 to resume.
 
@@ -73,7 +95,7 @@ The current Dev Container configuration requires `/dev/ttyUSB0` to exist before 
 Run these commands in the Dev Container from `/workspaces/elektor-robot`. If ESP-IDF is inactive, run `source /opt/esp/idf/export.sh` first. The component manager resolves LVGL and its ESP-IDF port using `dependencies.lock`. The first build may require network access.
 
 ```bash
-idf.py build
+idf.py reconfigure && idf.py build
 ```
 
 With both wheels raised and the battery switched off, flash the firmware and open the monitor.
@@ -141,7 +163,7 @@ The firmware uses the last pitch after a failed IMU read and resets the FIFO on 
 | `components/robot_app/` | Startup, calibration, drive commands and background tasks |
 | `components/robot_hardware/` | Board pins, sensors, motors and LCD |
 | `components/robot_control/` | Balance PID, steering and wheel-speed estimation |
-| `components/robot_remote/` | Wi-Fi access point, HTTP endpoints and embedded phone dashboard |
+| `components/robot_remote/` | Wi-Fi management, credential storage, web endpoints and phone dashboard |
 | `.devcontainer/` | VS Code container configuration |
 
 ## Configuration and versioning
@@ -156,6 +178,10 @@ The configured firmware version remains `0.1.0`.
 Build output, downloaded managed components, and original firmware backups are excluded from Git. Keep the original firmware backup separately.
 
 ## Validation
+
+The new networking changes still require testing on hardware. Flash the full project including the partition table. Do not erase flash. With the wheels secured clear of the bench, verify the calibration loads, AP QR works and STOP MOTORS disables drive. Check a wrong password, a successful join, reboot with the router available, router loss and fallback. Verify no automatic switch back, then forget home Wi-Fi, rotate the AP password and confirm it survives reset.
+
+### Earlier firmware
 
 The robot has completed unsupported balance and phone driving tests. Live voltage and LCD status were verified on the robot. To check the front distance display after flashing, support the robot with both wheels raised and move a flat target in front of the sensor. Start at 70 cm, move to 45 cm, then 55 cm, then back to 70 cm. Expect Allowed, Blocked, Blocked, then Allowed. Compare the displayed distance with a ruler measured from the sensor face.
 

@@ -8,6 +8,7 @@
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_lvgl_port.h"
+#include "lvgl.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -34,6 +35,9 @@ namespace robot_hardware
         lv_obj_t* state_label = nullptr;
         lv_obj_t* wifi_label = nullptr;
         lv_obj_t* voltage_label = nullptr;
+        lv_obj_t* address_label = nullptr;
+        lv_obj_t* hint_label = nullptr;
+        lv_obj_t* qr = nullptr;
         bool dashboard_ready = false;
 
         lv_obj_t* make_label(lv_obj_t* screen, int x, int y, uint32_t colour, const char* text)
@@ -216,25 +220,72 @@ namespace robot_hardware
             lv_obj_remove_style_all(dashboard);
             lv_obj_set_size(dashboard, robot_board::display_width, robot_board::display_height);
             lv_obj_remove_flag(dashboard, LV_OBJ_FLAG_SCROLLABLE);
-            make_label(dashboard, 16, 14, 0x8ab4ff, "ELEKTOR ROBOT");
-            make_label(dashboard, 16, 55, 0xaabaca, "Motor supply");
-            voltage_label = make_label(dashboard, 16, 77, 0xffffff, "--");
-            make_label(dashboard, 16, 119, 0xaabaca, "Wi-Fi");
-            wifi_label = make_label(dashboard, 16, 141, 0xffffff, "Starting");
-            make_label(dashboard, 16, 181, 0xaabaca, "Robot");
-            state_label = make_label(dashboard, 16, 203, 0x70e4b0, "Starting");
+            make_label(dashboard, 10, 10, 0x8ab4ff, "ELEKTOR ROBOT");
+            make_label(dashboard, 10, 43, 0xaabaca, "Motor supply");
+            voltage_label = make_label(dashboard, 10, 63, 0xffffff, "--");
+            make_label(dashboard, 10, 95, 0xaabaca, "Wi-Fi");
+            wifi_label = make_label(dashboard, 10, 115, 0xffffff, "Starting");
+            address_label = make_label(dashboard, 10, 167, 0x8ab4ff, "");
+            hint_label = make_label(dashboard, 10, 142, 0xffda82, "");
+            state_label = make_label(dashboard, 10, 207, 0x70e4b0, "Starting");
+            qr = lv_qrcode_create(dashboard);
+            if (qr)
+            {
+                lv_obj_add_flag(qr, LV_OBJ_FLAG_HIDDEN);
+                lv_qrcode_set_size(qr, 132);
+                lv_qrcode_set_dark_color(qr, lv_color_black());
+                lv_qrcode_set_light_color(qr, lv_color_white());
+                lv_obj_set_style_outline_width(qr, 16, 0);
+                lv_obj_set_style_outline_color(qr, lv_color_white(), 0);
+                lv_obj_set_style_outline_opa(qr, LV_OPA_COVER, 0);
+                lv_obj_set_style_outline_pad(qr, 0, 0);
+                lv_obj_set_pos(qr, 168, 22);
+            }
         }
         lvgl_port_unlock();
-        ESP_RETURN_ON_FALSE(state_label && wifi_label && voltage_label, ESP_ERR_NO_MEM, tag, "Dashboard allocation failed");
+        ESP_RETURN_ON_FALSE(state_label && wifi_label && voltage_label && address_label && hint_label, ESP_ERR_NO_MEM, tag, "Dashboard allocation failed");
         ESP_RETURN_ON_FALSE(log_label, ESP_ERR_NO_MEM, tag, "Text allocation failed");
         ESP_RETURN_ON_ERROR(gpio_set_level(backlight, 1), tag, "Backlight activation failed");
         dashboard_ready = true;
         return ESP_OK;
     }
 
-    void show_status(const char* state, const char* wifi, float supply_voltage)
+    void show_status(const char* state, const char* wifi, float supply_voltage,
+                     const char* address, const char* code, bool ap)
     {
         if (!dashboard_ready || !lvgl_port_lock(20)) return;
+        static char rendered_code[17] = {};
+        static bool qr_visible = false;
+        if (qr && ap && std::strcmp(code, rendered_code) != 0)
+        {
+            char payload[96];
+            const int length = std::snprintf(payload, sizeof(payload),
+                "WIFI:T:WPA;S:Elektor-Robot;P:%s;;", code);
+            qr_visible = lv_qrcode_update(qr, payload, length) == LV_RESULT_OK;
+            std::snprintf(rendered_code, sizeof(rendered_code), "%s", code);
+            if (qr_visible) lv_obj_remove_flag(qr, LV_OBJ_FLAG_HIDDEN);
+            else lv_obj_add_flag(qr, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (!ap && rendered_code[0])
+        {
+            lv_obj_add_flag(qr, LV_OBJ_FLAG_HIDDEN);
+            rendered_code[0] = 0;
+            qr_visible = false;
+        }
+        char url[40] = {};
+        if (*address)
+            std::snprintf(url, sizeof(url), "https://%s", address);
+        char hint[40] = {};
+        if (ap && qr_visible) std::snprintf(hint, sizeof(hint), "Scan to join");
+        else if (ap && *code) std::snprintf(hint, sizeof(hint), "Key %s", code);
+        if (std::strcmp(lv_label_get_text(address_label), url)) lv_label_set_text(address_label, url);
+        if (std::strcmp(lv_label_get_text(hint_label), hint)) lv_label_set_text(hint_label, hint);
+        if (std::strcmp(lv_label_get_text(wifi_label), wifi))
+        {
+            lv_obj_set_width(wifi_label, ap ? 140 : 300);
+            lv_label_set_long_mode(wifi_label, LV_LABEL_LONG_MODE_CLIP);
+            lv_obj_set_height(wifi_label, 20);
+        }
         char volts[24] = "--";
         if (supply_voltage > 0.0f)
             std::snprintf(volts, sizeof(volts), "%.2f V", supply_voltage);

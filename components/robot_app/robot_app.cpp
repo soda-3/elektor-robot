@@ -210,8 +210,7 @@ namespace robot_app
         struct MonitorConfig
         {
             bool voltage_ready;
-            bool wifi_ready;
-            bool dashboard_ready;
+            bool network_started;
         };
 
         void monitor_status(void* context)
@@ -247,13 +246,26 @@ namespace robot_app
                         default: state = status.forward_blocked ? "Balancing - forward blocked" : "Balancing";
                     }
                 }
+                const auto network = robot_remote::network_status();
+                using robot_remote::NetworkMode;
                 const char* wifi = "Unavailable";
-                if (config.wifi_ready)
+                if (config.network_started)
                 {
-                    if (!config.dashboard_ready) wifi = "Dashboard unavailable";
-                    else wifi = robot_remote::client_connected() ? "Connected" : "Elektor-Robot - waiting";
+                    switch (network.mode)
+                    {
+                        case NetworkMode::Starting: wifi = "Starting"; break;
+                        case NetworkMode::Connecting: wifi = "Joining home Wi-Fi"; break;
+                        case NetworkMode::Home: wifi = network.name; break;
+                        case NetworkMode::AccessPoint:
+                            wifi = robot_remote::client_connected() ? "AP connected" : "Elektor-Robot";
+                            if (network.join_failed) wifi = "Join failed - AP";
+                            if (network.save_failed) wifi = "Save failed - AP";
+                            break;
+                        case NetworkMode::Failed: break;
+                    }
                 }
-                robot_hardware::show_status(state, wifi, volts);
+                robot_hardware::show_status(state, wifi, volts, network.address, network.ap_password,
+                    network.mode == NetworkMode::AccessPoint);
                 vTaskDelay(pdMS_TO_TICKS(200));
             }
         }
@@ -496,11 +508,15 @@ namespace robot_app
             return;
         }
 
-        esp_err_t remote_result = robot_remote::init_wifi_ap();
-        const bool wifi_ready = remote_result == ESP_OK;
-        if (wifi_ready) remote_result = robot_remote::start_dashboard();
+        robot_hardware::show_status("Motors off", "Starting Wi-Fi", supply_voltage);
+        const esp_err_t remote_result = robot_remote::start_network_manager();
         if (remote_result != ESP_OK)
-            ESP_LOGW("robot_app", "Wi-Fi dashboard unavailable (%s)", esp_err_to_name(remote_result));
+        {
+            ::fcntl(STDIN_FILENO, F_SETFL, serial_flags);
+            robot_hardware::show_status("Motors off - reset", "Wi-Fi failed", supply_voltage);
+            ESP_LOGE("robot_app", "Wi-Fi unavailable (%s); motors remain off", esp_err_to_name(remote_result));
+            return;
+        }
 
         result = robot_hardware::start_imu_dmp();
         if (result != ESP_OK)
@@ -527,7 +543,7 @@ namespace robot_app
         }
 
         // This task outlives app_main after a dashboard stop.
-        static MonitorConfig monitor{voltage_ready, wifi_ready, remote_result == ESP_OK};
+        static MonitorConfig monitor{voltage_ready, remote_result == ESP_OK};
         if (xTaskCreatePinnedToCore(monitor_status, "robot_status", 4096,
                                     &monitor, tskIDLE_PRIORITY + 1,
                                     nullptr, 0) != pdPASS)

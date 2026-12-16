@@ -17,6 +17,15 @@ p{line-height:1.5;font-size:16px}#message{min-height:3em}small{color:#cbd5e1}
 [data-direction="F"]{grid-area:forward}[data-direction="B"]{grid-area:backward}
 [data-direction="L"]{grid-area:left}[data-direction="R"]{grid-area:right}
 #stop{width:100%}
+details{border-top:1px solid #374151;padding:16px 0 32px}
+summary{cursor:pointer;font-weight:600;color:#bfdbfe}
+fieldset{border:0;padding:0;margin:0;min-width:0}
+details input,details select,details button{display:block;width:100%;box-sizing:border-box;font:inherit;font-size:16px;margin:8px 0 15px;padding:12px;border-radius:10px;min-height:48px}
+details input,details select{background:#111827;border:1px solid #64748b;color:white}
+details button{font-weight:600}
+details .secondary{background:#26354d;color:#dbeafe}
+details [hidden]{display:none}
+#result{color:#93c5fd}
 </style>
 <h1>Elektor Robot</h1>
 <p id="state" role="status">Connecting…</p>
@@ -35,6 +44,22 @@ p{line-height:1.5;font-size:16px}#message{min-height:3em}small{color:#cbd5e1}
 <p>Hold an arrow to move. Release to slow down and keep balancing.</p>
 <button type="button" id="stop" disabled>STOP MOTORS</button>
 <p id="message" role="status">Waiting for robot status.</p>
+<details>
+<summary>Wi-Fi settings</summary>
+<p id="mode"></p>
+<p id="notice">Support the robot and press STOP MOTORS to edit Wi-Fi. Reset after setup to resume balancing.</p>
+<fieldset id="settings" disabled>
+<button id="scan" class="secondary">Find nearby networks</button>
+<select id="nearby" aria-label="Nearby networks" hidden></select>
+<label>Home Wi-Fi name<input id="ssid" maxlength="32" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+<label>Wi-Fi password<input id="password" type="password" maxlength="63" autocomplete="new-password"></label>
+<p>Use a trusted 2.4 GHz network. Anyone who can reach the robot on it can drive and change settings.</p>
+<button id="join">Connect and save</button>
+<button id="forget" class="secondary">Forget home Wi-Fi</button>
+<button id="rotate" class="secondary">Generate new Elektor password</button>
+</fieldset>
+<p id="result" role="status"></p>
+</details>
 <script>
 'use strict';
 let token = '';
@@ -47,6 +72,60 @@ const message = document.getElementById('message');
 const stop = document.getElementById('stop');
 const buttons = [...document.querySelectorAll('[data-direction]')];
 
+const byId = id => document.getElementById(id);
+const settings = byId('settings');
+const result = byId('result');
+let busy = false;
+
+function joinPacket(name, password) {
+    const encoder = new TextEncoder();
+    const ssid = encoder.encode(name);
+    const key = encoder.encode(password);
+    if (!ssid.length || ssid.length > 32 || ssid.includes(0))
+        throw new Error('Enter a Wi-Fi name of 1–32 bytes.');
+    if (key.length < 8 || key.length > 63 || key.includes(0))
+        throw new Error('Use a password of 8–63 bytes.');
+    return Uint8Array.of(74, ssid.length, ...ssid, ...key);
+}
+
+async function configure(action) {
+    if (busy || settings.disabled) return;
+    if (action === 'F' && !confirm('Forget the saved network and switch to Elektor-Robot?')) return;
+    if (action === 'R' && !confirm('Replace the Elektor password? The old QR will stop working and this session will end.')) return;
+    busy = true;
+    updateControls();
+    let switching = false;
+    try {
+        if (action === 'scan') {
+            result.textContent = 'Looking for Wi-Fi…';
+            const response = await request('/networks', null, 9000);
+            const names = new Set((await response.text()).split('\0').filter(Boolean));
+            const list = byId('nearby');
+            list.replaceChildren(new Option('Choose a network', ''));
+            for (const name of names) list.add(new Option(name, name));
+            list.hidden = !names.size;
+            result.textContent = names.size ? 'Choose a network or type its name.' : 'Type your network name manually.';
+            return;
+        }
+        const body = action === 'J' ? joinPacket(byId('ssid').value, byId('password').value) : action;
+        byId('password').value = '';
+        result.textContent = 'Sending settings…';
+        await request('/settings', body, 3500);
+        switching = true;
+        state.textContent = 'Wi-Fi switching · motors stopped';
+        message.textContent = 'Check the LCD for the result and new address.';
+        result.textContent = 'Wait up to 10 seconds. Join the network on the LCD and open the address shown. For a new Elektor password, forget the old network and scan again.';
+    } catch (error) {
+        result.textContent = error.message + ' Check the LCD if disconnected.';
+    } finally {
+        busy = switching;
+        updateControls();
+    }
+}
+byId('nearby').onchange = event => { byId('ssid').value = event.target.value; };
+for (const [id, action] of [['scan','scan'],['join','J'],['forget','F'],['rotate','R']])
+    byId(id).onclick = () => configure(action);
+
 function canDrive(direction) {
     return !stopping && snapshot?.fresh && snapshot.running && !snapshot.fault &&
         !(direction === 'F' && snapshot.forward_blocked);
@@ -56,12 +135,15 @@ function updateControls() {
     for (const button of buttons) {
         button.disabled = !canDrive(button.dataset.direction);
     }
+    settings.disabled = busy || !snapshot?.stopped || snapshot.fault || !token;
+    byId('notice').hidden = Boolean(snapshot?.stopped && !snapshot.fault);
     stop.disabled = !token || stopping || Boolean(snapshot?.stopped);
 }
 
-async function request(path, body, timeout = 900) {
+async function request(path, body, timeout = 900, newPress = false) {
     const headers = {'X-Robot-Token': token};
     if (path === '/command' && body !== 'S') {
+        if (newPress) headers['X-Robot-Press'] = '1';
         headers['X-Robot-Sequence'] = String(++sequence);
     }
     const abort = new AbortController();
@@ -86,14 +168,14 @@ function release() {
     request('/command', 'N', 300).catch(() => {});
 }
 
-async function renew(press) {
+async function renew(press, newPress = false) {
     if (held !== press) return;
     if (document.hidden || !canDrive(press.direction)) {
         release();
         return;
     }
     try {
-        await request('/command', press.direction, 300);
+        await request('/command', press.direction, 300, newPress);
         if (held === press) {
             press.timer = setTimeout(() => renew(press), 120);
         }
@@ -105,23 +187,14 @@ async function renew(press) {
     }
 }
 
-async function startHold(button, input, identifier) {
+function startHold(button, input, identifier) {
     const direction = button.dataset.direction;
     if (held || !canDrive(direction)) return;
     const press = {button, direction, input, identifier, timer: 0};
     held = press;
     button.classList.add('holding');
     message.textContent = '';
-    try {
-        // Clear a previous hold even if its release was lost during a disconnect.
-        await request('/command', 'N', 300);
-        await renew(press);
-    } catch (error) {
-        if (held === press) {
-            message.textContent = error.message;
-            release();
-        }
-    }
+    return renew(press, true);
 }
 
 function releasePointer(event) {
@@ -183,11 +256,12 @@ stop.addEventListener('click', async () => {
 });
 
 async function poll() {
-    if (!document.hidden) {
+    if (!document.hidden && !busy) {
         try {
+            const pressAtPoll = held;
             const response = await request('/poll');
             snapshot = await response.json();
-            if (held && (snapshot.release_required || !canDrive(held.direction))) release();
+            if (held && ((held === pressAtPoll && snapshot.release_required) || !canDrive(held.direction))) release();
             if (!snapshot.fresh) state.textContent = 'Waiting for balance readings';
             else if (snapshot.fault) state.textContent = 'Motor stop error — cut power';
             else if (snapshot.stopped) state.textContent = 'Motors stopped — reset to resume';
@@ -207,7 +281,7 @@ async function poll() {
             release();
             for (const id of ['tilt', 'voltage', 'distance', 'obstacle'])
                 document.getElementById(id).textContent = '—';
-            state.textContent = 'Connection lost';
+            state.textContent = 'Connection lost · reload to reconnect';
         }
         updateControls();
     }
@@ -218,12 +292,14 @@ async function initialise() {
     try {
         const response = await fetch('/session', {headers: {'X-Robot-Page': '1'}, cache: 'no-store'});
         if (!response.ok) throw new Error('Cannot open control session');
+        const home = response.headers.get('X-Robot-Network') === 'home';
+        byId('mode').textContent = home ? 'Connected via home Wi-Fi' : 'Connected directly to Elektor-Robot';
         token = await response.text();
         message.textContent = '';
         poll();
     } catch (error) {
         state.textContent = 'Cannot connect';
-        message.textContent = 'Reconnect to Elektor-Robot and reload.';
+        message.textContent = 'Check the address on the LCD and reload.';
     }
 }
 

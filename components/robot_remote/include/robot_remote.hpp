@@ -13,8 +13,19 @@ namespace robot_remote
         float tilt_deg = 0.0f;
     };
 
-    esp_err_t init_wifi_ap();
-    esp_err_t start_dashboard();
+    enum class NetworkMode { Starting, Connecting, Home, AccessPoint, Failed };
+    struct NetworkInfo
+    {
+        NetworkMode mode = NetworkMode::Starting;
+        char name[33] = {};
+        char address[16] = {};
+        char ap_password[17] = {};
+        bool join_failed = false;
+        bool save_failed = false;
+    };
+
+    esp_err_t start_network_manager();
+    NetworkInfo network_status();
     // 'D' ends phone motion in neutral. Only 'S' requests motor shutdown.
     char read_command();
     void block_phone_forward();

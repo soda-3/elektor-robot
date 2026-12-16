@@ -8,10 +8,15 @@
 #include "esp_random.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
-#include "bootloader_random.h"
-#include "nvs.h"
-#include "nvs_flash.h"
+#include "wifi_store.hpp"
+#include "esp_https_server.h"
+#include "mbedtls/platform_util.h"
+#include <atomic>
+#include <new>
 #include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "freertos/event_groups.h"
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -21,17 +26,43 @@
 
 extern const char dashboard_html[] asm("_binary_robot_dashboard_html_start");
 
+extern const uint8_t cert_start[] asm("_binary_robot_cert_pem_start");
+extern const uint8_t cert_end[] asm("_binary_robot_cert_pem_end");
+extern const uint8_t key_start[] asm("_binary_robot_key_pem_start");
+extern const uint8_t key_end[] asm("_binary_robot_key_pem_end");
+
 namespace robot_remote
 {
     namespace
     {
         constexpr char tag[] = "robot_remote";
         constexpr char network_name[] = "Elektor-Robot";
-        constexpr std::size_t password_length = 16;
-        bool init_attempted = false;
-        bool ap_ready = false;
+        struct NetworkChange
+        {
+            char action = 0;
+            char ssid[33] = {};
+            char passphrase[64] = {};
+        };
+        QueueHandle_t changes = nullptr;
+        EventGroupHandle_t events = nullptr;
+        constexpr int home_connect_ms = 20000;
+        constexpr int network_startup_ms = home_connect_ms + 8000; // Allow time for AP fallback and HTTPS.
+        constexpr EventBits_t got_ip = BIT0;
+        constexpr EventBits_t associated = BIT4;
+        constexpr unsigned home_retries = 3;
+        std::atomic<bool> home_enabled{false};
+        constexpr EventBits_t ap_started = BIT1;
+        constexpr EventBits_t dashboard_ready = BIT2;
+        constexpr EventBits_t startup_failed = BIT3;
+        esp_netif_t* station = nullptr;
+        esp_netif_t* access_point = nullptr;
+        NetworkInfo network_info{};
+        std::atomic<bool> station_active{false};
+        bool home_mode = false;
+        Credentials saved{};
+        std::atomic<bool> changing{false};
         httpd_handle_t server = nullptr;
-        char ap_host[32] = {};
+        char ap_host[16] = {};
         char ap_origin[40] = {};
         char session_token[33] = {};
 
@@ -95,7 +126,7 @@ namespace robot_remote
         bool authorised(httpd_req_t* request)
         {
             char origin[40] = {}, token[33] = {};
-            return correct_host(request) && session_token[0] &&
+            return (!home_mode || station_active.load()) && correct_host(request) && session_token[0] &&
                 httpd_req_get_hdr_value_str(request, "Origin", origin, sizeof(origin)) == ESP_OK &&
                 std::strcmp(origin, ap_origin) == 0 &&
                 httpd_req_get_hdr_value_str(request, "X-Robot-Token", token, sizeof(token)) == ESP_OK &&
@@ -112,7 +143,7 @@ namespace robot_remote
 
         esp_err_t page_handler(httpd_req_t* request)
         {
-            if (!correct_host(request)) return reply(request, "403 Forbidden", "Use the AP IP address");
+            if (!correct_host(request)) return reply(request, "403 Forbidden", "Use the address on the LCD");
             httpd_resp_set_type(request, "text/html");
             httpd_resp_set_hdr(request, "Content-Security-Policy",
                 "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
@@ -141,6 +172,7 @@ namespace robot_remote
                 session_token[2 * i + 1] = hex[random_bytes[i] & 15];
             }
             session_token[32] = '\0';
+            httpd_resp_set_hdr(request, "X-Robot-Network", home_mode ? "home" : "ap");
             return reply(request, "200 OK", session_token);
         }
 
@@ -174,6 +206,10 @@ namespace robot_remote
         {
             if (!authorised(request)) return reply(request, "403 Forbidden", "Reload the dashboard");
             if (request->content_len != 1) return reply(request, "400 Bad Request", "One command required");
+            // Only a fresh press may start motion. A delayed renewal cannot restart it.
+            char press[2]{};
+            const bool new_press = httpd_req_get_hdr_value_str(
+                request, "X-Robot-Press", press, sizeof(press)) == ESP_OK && press[0] == '1';
             char value = 0;
             if (httpd_req_recv(request, &value, 1) != 1) return ESP_FAIL;
             if (!value || !std::strchr("FBLRNS", value))
@@ -202,9 +238,11 @@ namespace robot_remote
                     end_motion(false);
                     accepted = true;
                 }
-                else if (!release_required && status_fresh(now) && latest_status.running &&
+                else if ((new_press || (!release_required && held_direction == value)) &&
+                         status_fresh(now) && latest_status.running &&
                          !latest_status.fault && (value != 'F' || !latest_status.forward_blocked))
                 {
+                    release_required = false;
                     held_direction = pending_direction = value;
                     motion_us = now;
                     accepted = true;
@@ -215,152 +253,421 @@ namespace robot_remote
                          accepted ? "Command accepted" : "Movement unavailable; release and press again");
         }
 
-        esp_err_t load_or_create_password(char (&password)[password_length + 1])
+        esp_err_t scan_handler(httpd_req_t* request)
         {
-            // Never erase NVS: it also contains the IMU calibration.
-            ESP_RETURN_ON_ERROR(nvs_flash_init(), tag, "NVS initialisation failed");
-            nvs_handle_t storage = 0;
-            ESP_RETURN_ON_ERROR(
-                nvs_open("robot_remote", NVS_READWRITE, &storage),
-                tag, "Wi-Fi password storage failed");
-
-            std::size_t size = sizeof(password);
-            esp_err_t result = nvs_get_str(storage, "ap_password", password, &size);
-            const bool generated = result == ESP_ERR_NVS_NOT_FOUND;
-            if (generated)
+            if (!authorised(request)) return reply(request, "403 Forbidden", "Reconnect");
+            Status status{};
+            if (!read_status(status) || !status.stopped || status.fault)
+                return reply(request, "409 Conflict", "Stop motors first");
+            // Scanning is only initiated by the Settings button. It never selects a network.
+            wifi_scan_config_t scan{};
+            scan.scan_time.active.max = 100;
+            if (esp_wifi_scan_start(&scan, true) != ESP_OK)
+                return reply(request, "503 Service Unavailable", "Enter the network name manually");
+            uint16_t count = 12;
+            auto* records = new (std::nothrow) wifi_ap_record_t[count];
+            if (!records || esp_wifi_scan_get_ap_records(&count, records) != ESP_OK)
             {
-                constexpr char alphabet[] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-                static_assert(sizeof(alphabet) - 1 == 32);
-                uint8_t random_bytes[password_length];
-                // Called before Wi-Fi/BT starts; no ADC is used by this project.
-                bootloader_random_enable();
-                esp_fill_random(random_bytes, sizeof(random_bytes));
-                bootloader_random_disable();
-                for (std::size_t i = 0; i < password_length; ++i)
-                    password[i] = alphabet[random_bytes[i] & 31];
-                password[password_length] = '\0';
-                result = nvs_set_str(storage, "ap_password", password);
-                if (result == ESP_OK) result = nvs_commit(storage);
+                delete[] records;
+                esp_wifi_clear_ap_list();
+                return reply(request, "503 Service Unavailable", "Scan failed");
             }
-            nvs_close(storage);
-            if (result != ESP_OK) return result;
-
-            for (std::size_t i = 0; i < password_length; ++i)
+            // NUL-separated SSIDs preserve punctuation without interpreting it as HTML.
+            char list[12 * 33] = {};
+            size_t used = 0;
+            for (unsigned i = 0; i < count; ++i)
             {
-                bool valid_character =
-                    (password[i] >= 'A' && password[i] <= 'Z') ||
-                    (password[i] >= '2' && password[i] <= '9');
-                if (!valid_character) return ESP_ERR_INVALID_STATE;
+                const auto& entry = records[i];
+                if (!entry.ssid[0] || entry.authmode == WIFI_AUTH_OPEN) continue;
+                const size_t length = strnlen(reinterpret_cast<const char*>(entry.ssid), 32);
+                std::memcpy(list + used, entry.ssid, length);
+                used += length + 1;
             }
-            if (password[password_length] != '\0') return ESP_ERR_INVALID_STATE;
-            ESP_LOGI(tag, "%s Wi-Fi AP password in NVS", generated ? "Saved new" : "Loaded existing");
-            return ESP_OK;
+            delete[] records;
+            httpd_resp_set_type(request, "application/octet-stream");
+            return httpd_resp_send(request, list, used);
         }
 
-        void wifi_event(void*, esp_event_base_t, int32_t event_id, void*)
+        esp_err_t settings_handler(httpd_req_t* request)
         {
-            if (event_id == WIFI_EVENT_AP_STACONNECTED)
+            if (!authorised(request)) return reply(request, "403 Forbidden", "Reconnect");
+            Status status{};
+            if (!read_status(status) || !status.stopped || status.fault)
+                return reply(request, "409 Conflict", "Stop motors first");
+            // J + one length byte + SSID bytes + password bytes, or a single action byte.
+            uint8_t body[2 + 32 + 63]{};
+            const size_t size = request->content_len;
+            if (size == 0 || size > sizeof(body)) return reply(request, "400 Bad Request", "Bad length");
+            size_t received = 0;
+            while (received < size)
+            {
+                const int n = httpd_req_recv(request, reinterpret_cast<char*>(body) + received, size - received);
+                if (n <= 0) return ESP_FAIL;
+                received += n;
+            }
+            NetworkChange change{};
+            change.action = body[0];
+            if (change.action == 'J')
+            {
+                const size_t len = body[1];
+                if (!len || len > 32 || size < len + 10 || size > len + 65 ||
+                    std::memchr(body + 2, 0, size - 2))
+                    return reply(request, "400 Bad Request", "Check network name and password");
+                std::memcpy(change.ssid, body + 2, len);
+                std::memcpy(change.passphrase, body + 2 + len, size - 2 - len);
+            }
+            else if (size != 1 || (change.action != 'F' && change.action != 'R'))
+                return reply(request, "400 Bad Request", "Invalid action");
+
+            mbedtls_platform_zeroize(body, sizeof(body));
+            bool accepted = false;
+            if (!changing.exchange(true))
+            {
+                accepted = xQueueSend(changes, &change, 0) == pdTRUE;
+                if (!accepted) changing.store(false);
+            }
+            mbedtls_platform_zeroize(&change, sizeof(change));
+            if (!accepted) return reply(request, "409 Conflict", "Network busy");
+            return reply(request, "202 Accepted", "Check the LCD for the new address");
+        }
+
+        void cancel_drive()
+        {
+            portENTER_CRITICAL(&shared_lock);
+            end_motion(true);
+            neutral_pending = true;
+            portEXIT_CRITICAL(&shared_lock);
+        }
+
+        const char* disconnect_reason(unsigned reason)
+        {
+            switch (reason)
+            {
+                case WIFI_REASON_BEACON_TIMEOUT: return "Router beacon timeout";
+                case WIFI_REASON_NO_AP_FOUND: return "Network not found";
+                case WIFI_REASON_AUTH_FAIL: return "Authentication failed";
+                case WIFI_REASON_ASSOC_FAIL: return "Association failed";
+                case WIFI_REASON_HANDSHAKE_TIMEOUT: return "Wi-Fi handshake timed out";
+                case WIFI_REASON_CONNECTION_FAIL: return "Connection failed";
+                case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY: return "Incompatible Wi-Fi security";
+                case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD: return "Security below configured minimum";
+                case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD: return "Signal below configured minimum";
+                default: return "See ESP-IDF Wi-Fi reason code";
+            }
+        }
+
+        void wifi_event(void*, esp_event_base_t base, int32_t event, void* data)
+        {
+            if (base == WIFI_EVENT && event == WIFI_EVENT_STA_CONNECTED)
+            {
+                if (home_enabled.load())
+                {
+                    xEventGroupSetBits(events, associated);
+                    ESP_LOGI(tag, "Home Wi-Fi connected; waiting for an IP address");
+                }
+                return;
+            }
+            if (base == IP_EVENT && event == IP_EVENT_STA_GOT_IP)
+            {
+                if (!home_enabled.load()) return;
+                xEventGroupSetBits(events, got_ip);
+                ESP_LOGI(tag, "Home Wi-Fi IP address assigned");
+                return;
+            }
+            if (base == WIFI_EVENT && event == WIFI_EVENT_AP_START)
+                xEventGroupSetBits(events, ap_started);
+            if (base == WIFI_EVENT && event == WIFI_EVENT_AP_STACONNECTED)
             {
                 portENTER_CRITICAL(&shared_lock);
                 wifi_connected = true;
                 portEXIT_CRITICAL(&shared_lock);
-                ESP_LOGI(tag, "Wi-Fi client connected");
             }
-            else if (event_id == WIFI_EVENT_AP_STADISCONNECTED)
+            if (base == WIFI_EVENT && event == WIFI_EVENT_AP_STADISCONNECTED)
             {
                 portENTER_CRITICAL(&shared_lock);
                 wifi_connected = false;
-                if (held_direction) end_motion(true);
+                end_motion(true);
                 portEXIT_CRITICAL(&shared_lock);
-                ESP_LOGI(tag, "Wi-Fi client disconnected");
             }
-        }
-    }
-
-    esp_err_t init_wifi_ap()
-    {
-        // One setup attempt per boot; call before any other Wi-Fi/BT/ADC setup.
-        if (init_attempted) return ESP_ERR_INVALID_STATE;
-        init_attempted = true;
-
-        char password[password_length + 1] = {};
-        ESP_RETURN_ON_ERROR(
-            load_or_create_password(password), tag, "AP password setup failed");
-        ESP_RETURN_ON_ERROR(esp_netif_init(), tag, "Network setup failed");
-        esp_err_t result = esp_event_loop_create_default();
-        if (result != ESP_OK && result != ESP_ERR_INVALID_STATE)
-        {
-            ESP_LOGE(tag, "Event loop setup failed (%s)", esp_err_to_name(result));
-            return result;
-        }
-
-        esp_netif_t* network = esp_netif_create_default_wifi_ap();
-        ESP_RETURN_ON_FALSE(network, ESP_ERR_NO_MEM, tag, "AP interface allocation failed");
-
-        wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
-        ESP_RETURN_ON_ERROR(esp_wifi_init(&init), tag, "Wi-Fi driver setup failed");
-        ESP_RETURN_ON_ERROR(
-            esp_wifi_set_storage(WIFI_STORAGE_RAM), tag, "Wi-Fi storage setup failed");
-        ESP_RETURN_ON_ERROR(
-            esp_event_handler_instance_register(
-                WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, nullptr, nullptr),
-            tag, "Wi-Fi event setup failed");
-
-        wifi_config_t config = {};
-        std::memcpy(config.ap.ssid, network_name, sizeof(network_name));
-        config.ap.ssid_len = sizeof(network_name) - 1;
-        std::memcpy(config.ap.password, password, sizeof(password));
-        config.ap.channel = 6;
-        config.ap.max_connection = 1;
-        config.ap.authmode = WIFI_AUTH_WPA2_PSK;
-
-        ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_AP), tag, "AP mode setup failed");
-        ESP_RETURN_ON_ERROR(
-            esp_wifi_set_config(WIFI_IF_AP, &config), tag, "AP configuration failed");
-        ESP_RETURN_ON_ERROR(esp_wifi_start(), tag, "AP start failed");
-
-        esp_netif_ip_info_t address = {};
-        ESP_RETURN_ON_ERROR(
-            esp_netif_get_ip_info(network, &address), tag, "AP address read failed");
-        ESP_LOGI(tag, "Wi-Fi AP: %s", network_name);
-        ESP_LOGI(tag, "AP password: %s", password);
-        ESP_LOGI(tag, "AP address: " IPSTR, IP2STR(&address.ip));
-        std::snprintf(ap_host, sizeof(ap_host), IPSTR, IP2STR(&address.ip));
-        std::snprintf(ap_origin, sizeof(ap_origin), "http://%s", ap_host);
-        ap_ready = true;
-        return ESP_OK;
-    }
-
-    esp_err_t start_dashboard()
-    {
-        if (!ap_ready || server) return ESP_ERR_INVALID_STATE;
-        httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-        config.task_priority = 1;
-        config.core_id = 0;
-        config.stack_size = 6144;
-        config.max_open_sockets = 4;
-        config.lru_purge_enable = true;
-        config.recv_wait_timeout = 1;
-        config.send_wait_timeout = 1;
-        ESP_RETURN_ON_ERROR(httpd_start(&server, &config), tag, "Dashboard start failed");
-        const httpd_uri_t routes[] = {
-            {.uri = "/", .method = HTTP_GET, .handler = page_handler, .user_ctx = nullptr},
-            {.uri = "/session", .method = HTTP_GET, .handler = session_handler, .user_ctx = nullptr},
-            {.uri = "/poll", .method = HTTP_POST, .handler = poll_handler, .user_ctx = nullptr},
-            {.uri = "/command", .method = HTTP_POST, .handler = command_handler, .user_ctx = nullptr}
-        };
-        for (const httpd_uri_t& route : routes)
-        {
-            esp_err_t result = httpd_register_uri_handler(server, &route);
-            if (result != ESP_OK)
+            if ((base == WIFI_EVENT && event == WIFI_EVENT_STA_DISCONNECTED) ||
+                (base == IP_EVENT && event == IP_EVENT_STA_LOST_IP))
             {
-                httpd_stop(server);
-                server = nullptr;
-                return result;
+                if (!home_enabled.load()) return; // Ignore intentional radio shutdown.
+                if (base == WIFI_EVENT) xEventGroupClearBits(events, associated | got_ip);
+                else xEventGroupClearBits(events, got_ip);
+                const bool was_active = station_active.exchange(false);
+                if (was_active)
+                {
+                    cancel_drive();
+                    NetworkChange lost{};
+                    lost.action = 'D';
+                    xQueueSend(changes, &lost, 0);
+                }
+
+                if (base == IP_EVENT)
+                    ESP_LOGW(tag, "Home Wi-Fi lost its IP address");
+                else if (data)
+                {
+                    const auto* info = static_cast<const wifi_event_sta_disconnected_t*>(data);
+                    const unsigned reason = info->reason;
+                    ESP_LOGW(tag, "Home Wi-Fi disconnected: %s (reason=%u)",
+                             disconnect_reason(reason), reason);
+                    if (info->rssi < 0)
+                        ESP_LOGI(tag, "Signal at disconnect: %d dBm", static_cast<int>(info->rssi));
+                }
+                if (was_active) ESP_LOGW(tag, "Home link lost; switching to Elektor-Robot AP");
             }
         }
-        ESP_LOGI(tag, "Dashboard: %s", ap_origin);
-        return ESP_OK;
+
+        void publish(const NetworkInfo& info)
+        {
+            portENTER_CRITICAL(&shared_lock);
+            network_info = info;
+            portEXIT_CRITICAL(&shared_lock);
+        }
+
+        esp_err_t open_dashboard();
+        void close_dashboard()
+        {
+            if (server)
+            {
+                httpd_ssl_stop(server);
+                server = nullptr;
+            }
+            session_token[0] = 0;
+            cancel_drive();
+        }
+
+        esp_err_t start_network(const Credentials& credentials, bool home)
+        {
+            home_mode = home;
+            wifi_config_t cfg{};
+            if (home)
+            {
+                std::memcpy(cfg.sta.ssid, credentials.ssid, sizeof(cfg.sta.ssid));
+                std::memcpy(cfg.sta.password, credentials.passphrase, sizeof(credentials.passphrase));
+                cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+                cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+                cfg.sta.failure_retry_cnt = home_retries;
+                cfg.sta.pmf_cfg.capable = true;
+                cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+            }
+            else
+            {
+                std::memcpy(cfg.ap.ssid, network_name, sizeof(network_name));
+                cfg.ap.ssid_len = sizeof(network_name) - 1;
+                std::memcpy(cfg.ap.password, credentials.ap_password, sizeof(credentials.ap_password));
+                cfg.ap.channel = 6;
+                cfg.ap.max_connection = 1;
+                cfg.ap.authmode = WIFI_AUTH_WPA2_PSK;
+            }
+            // The idle station interface in AP mode is only for a user-requested scan.
+            ESP_RETURN_ON_ERROR(esp_wifi_set_mode(home ? WIFI_MODE_STA : WIFI_MODE_APSTA), tag, "Wi-Fi mode");
+            ESP_RETURN_ON_ERROR(esp_wifi_set_config(home ? WIFI_IF_STA : WIFI_IF_AP, &cfg), tag, "Wi-Fi setup");
+            home_enabled.store(home);
+            xEventGroupClearBits(events, got_ip | ap_started | associated);
+            ESP_RETURN_ON_ERROR(esp_wifi_start(), tag, "Radio start");
+            if (home)
+            {
+                // Receive drive commands without waiting for the router’s next wake interval.
+                ESP_RETURN_ON_ERROR(esp_wifi_set_ps(WIFI_PS_NONE), tag, "Disable station modem sleep");
+                ESP_LOGI(tag, "Joining home Wi-Fi (up to %u retries per AP, %d s total)",
+                         home_retries, home_connect_ms / 1000);
+                ESP_RETURN_ON_ERROR(esp_wifi_connect(), tag, "Station connect");
+                if (!(xEventGroupWaitBits(events, got_ip, pdTRUE, pdFALSE, pdMS_TO_TICKS(home_connect_ms)) & got_ip))
+                {
+                    if (xEventGroupGetBits(events) & associated)
+                        ESP_LOGW(tag, "Home Wi-Fi timeout: connected but no IP address received");
+                    else
+                        ESP_LOGW(tag, "Home Wi-Fi timeout: no active connection to the router");
+                    return ESP_ERR_TIMEOUT;
+                }
+                station_active.store(true);
+                wifi_ap_record_t link{};
+                if (esp_wifi_sta_get_ap_info(&link) != ESP_OK) return ESP_FAIL;
+            }
+            else if (!(xEventGroupWaitBits(events, ap_started, pdTRUE, pdFALSE, pdMS_TO_TICKS(3000)) & ap_started))
+                return ESP_ERR_TIMEOUT;
+            esp_netif_ip_info_t ip{};
+            ESP_RETURN_ON_ERROR(esp_netif_get_ip_info(home ? station : access_point, &ip), tag, "Read IP");
+            if (!ip.ip.addr) return ESP_FAIL;
+            std::snprintf(ap_host, sizeof(ap_host), IPSTR, IP2STR(&ip.ip));
+            std::snprintf(ap_origin, sizeof(ap_origin), "https://%s", ap_host);
+            return open_dashboard();
+        }
+
+        void stop_network()
+        {
+            home_enabled.store(false);
+            station_active.store(false);
+            close_dashboard();
+            esp_wifi_stop();
+            portENTER_CRITICAL(&shared_lock);
+            wifi_connected = false;
+            portEXIT_CRITICAL(&shared_lock);
+        }
+
+        esp_err_t run_network()
+        {
+            ESP_RETURN_ON_ERROR(esp_netif_init(), tag, "Network setup");
+            const esp_err_t loop = esp_event_loop_create_default();
+            if (loop != ESP_OK && loop != ESP_ERR_INVALID_STATE) return loop;
+            access_point = esp_netif_create_default_wifi_ap();
+            station = esp_netif_create_default_wifi_sta();
+            if (!station || !access_point) return ESP_ERR_NO_MEM;
+            wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+            init.nvs_enable = 0;
+            ESP_RETURN_ON_ERROR(esp_wifi_init(&init), tag, "Radio setup");
+            ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), tag, "Wi-Fi storage");
+            ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, nullptr), tag, "Wi-Fi events");
+            ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, wifi_event, nullptr), tag, "IP events");
+
+            NetworkChange change{};
+            for (;;)
+            {
+                Credentials candidate = saved;
+                NetworkInfo info{};
+                if (change.action == 'J')
+                {
+                    std::memcpy(candidate.ssid, change.ssid, sizeof(candidate.ssid));
+                    std::memcpy(candidate.passphrase, change.passphrase, sizeof(candidate.passphrase));
+                }
+                else if (change.action == 'F')
+                {
+                    std::memset(candidate.ssid, 0, sizeof(candidate.ssid));
+                    std::memset(candidate.passphrase, 0, sizeof(candidate.passphrase));
+                }
+                if (change.action == 'R') random_password(candidate.ap_password);
+
+                bool use_home = candidate.ssid[0] && (!change.action || change.action == 'J' ||
+                                                     (change.action == 'R' && home_mode));
+                info.mode = use_home ? NetworkMode::Connecting : NetworkMode::Starting;
+                publish(info);
+                if (change.action)
+                {
+                    // The HTTP handler has returned before httpd_ssl_stop completes.
+                    if (change.action != 'D') vTaskDelay(pdMS_TO_TICKS(350));
+                    stop_network();
+                }
+                const esp_err_t join_result = use_home ? start_network(candidate, true) : ESP_OK;
+                if (join_result != ESP_OK)
+                {
+                    ESP_LOGW(tag, "Home network startup failed (%s); starting Elektor-Robot AP",
+                             esp_err_to_name(join_result));
+                    stop_network();
+                    use_home = false;
+                    info.join_failed = true;
+                }
+
+                // Never replace working credentials with a failed join.
+                if ((change.action == 'J' && use_home) || change.action == 'F' || change.action == 'R')
+                {
+                    if (save_credentials(candidate) == ESP_OK) saved = candidate;
+                    else
+                    {
+                        info.save_failed = true;
+                        if (use_home) stop_network();
+                        use_home = false;
+                    }
+                }
+                if (!use_home)
+                    ESP_RETURN_ON_ERROR(start_network(saved, false), tag, "Fallback access point");
+                info.mode = use_home ? NetworkMode::Home : NetworkMode::AccessPoint;
+                std::snprintf(info.name, sizeof(info.name), "%s", use_home ? saved.ssid : network_name);
+                std::snprintf(info.address, sizeof(info.address), "%s", ap_host);
+                if (!use_home) std::memcpy(info.ap_password, saved.ap_password, sizeof(info.ap_password));
+                publish(info);
+                xEventGroupSetBits(events, dashboard_ready);
+                mbedtls_platform_zeroize(&candidate, sizeof(candidate));
+                mbedtls_platform_zeroize(&change, sizeof(change));
+                changing.store(false);
+                do
+                {
+                    xQueueReceive(changes, &change, portMAX_DELAY);
+                } while (change.action == 'D' && !use_home);
+            }
+        }
+
+        void network_task(void*)
+        {
+            const esp_err_t result = run_network();
+            ESP_LOGE(tag, "Network unavailable (%s)", esp_err_to_name(result));
+            NetworkInfo info{};
+            info.mode = NetworkMode::Failed;
+            publish(info);
+            xEventGroupSetBits(events, startup_failed);
+            vTaskDelete(nullptr);
+        }
+
+        esp_err_t open_dashboard()
+        {
+            httpd_ssl_config_t tls = HTTPD_SSL_CONFIG_DEFAULT();
+            auto& config = tls.httpd;
+            tls.servercert = cert_start;
+            tls.servercert_len = cert_end - cert_start;
+            tls.prvtkey_pem = key_start;
+            tls.prvtkey_len = key_end - key_start;
+            tls.port_secure = 443;
+            config.task_priority = 1;
+            config.core_id = 0;
+            config.stack_size = 10240;
+            config.max_open_sockets = 2;
+            config.lru_purge_enable = true;
+            config.recv_wait_timeout = 1;
+            config.send_wait_timeout = 1;
+            const esp_err_t result = httpd_ssl_start(&server, &tls);
+            if (result != ESP_OK) { server = nullptr; return result; }
+            const httpd_uri_t routes[] = {
+                {.uri = "/", .method = HTTP_GET, .handler = page_handler, .user_ctx = nullptr},
+                {.uri = "/session", .method = HTTP_GET, .handler = session_handler, .user_ctx = nullptr},
+                {.uri = "/poll", .method = HTTP_POST, .handler = poll_handler, .user_ctx = nullptr},
+                {.uri = "/networks", .method = HTTP_POST, .handler = scan_handler, .user_ctx = nullptr},
+                {.uri = "/settings", .method = HTTP_POST, .handler = settings_handler, .user_ctx = nullptr},
+                {.uri = "/command", .method = HTTP_POST, .handler = command_handler, .user_ctx = nullptr}
+            };
+            for (const httpd_uri_t& route : routes)
+            {
+                esp_err_t result = httpd_register_uri_handler(server, &route);
+                if (result != ESP_OK)
+                {
+                    close_dashboard();
+                    return result;
+                }
+            }
+            ESP_LOGI(tag, "Dashboard: %s", ap_origin);
+            return ESP_OK;
+        }
+
+    }
+
+    NetworkInfo network_status()
+    {
+        portENTER_CRITICAL(&shared_lock);
+        const NetworkInfo copy = network_info;
+        portEXIT_CRITICAL(&shared_lock);
+        return copy;
+    }
+
+    esp_err_t start_network_manager()
+    {
+        if (changes) return ESP_ERR_INVALID_STATE;
+        ESP_RETURN_ON_ERROR(load_credentials(saved), tag, "Open Wi-Fi storage");
+        events = xEventGroupCreate();
+        if (!events) return ESP_ERR_NO_MEM;
+        changes = xQueueCreate(1, sizeof(NetworkChange));
+        if (!changes || xTaskCreatePinnedToCore(network_task, "wifi_manager", 8192, nullptr,
+                                                2, nullptr, 0) != pdPASS)
+        {
+            if (changes) vQueueDelete(changes);
+            changes = nullptr;
+            vEventGroupDelete(events);
+            return ESP_ERR_NO_MEM;
+        }
+        // Only startup waits here. A later link loss never blocks the balance loop.
+        const auto bits = xEventGroupWaitBits(events, dashboard_ready | startup_failed,
+                                              pdFALSE, pdFALSE, pdMS_TO_TICKS(network_startup_ms));
+        if (bits & startup_failed) return ESP_FAIL;
+        return (bits & dashboard_ready) ? ESP_OK : ESP_ERR_TIMEOUT;
     }
 
     char read_command()
