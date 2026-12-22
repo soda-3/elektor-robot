@@ -74,7 +74,9 @@ namespace robot_remote
         bool release_required = false;
         bool stop_requested = false;
         bool stop_pending = false;
-        uint32_t last_sequence = 0;
+        // Only the HTTPS server task owns these session pointers.
+        struct DriveSession { bool authenticated = false; };
+        DriveSession* active_drive = nullptr;
         int64_t motion_us = 0;
         bool wifi_connected = false;
         constexpr int64_t distance_timeout_us = 500000;
@@ -106,16 +108,6 @@ namespace robot_remote
                 end_motion(true);
         }
 
-        bool read_sequence(httpd_req_t* request, uint32_t& sequence)
-        {
-            char value[12] = {};
-            if (httpd_req_get_hdr_value_str(request, "X-Robot-Sequence", value, sizeof(value)) != ESP_OK)
-                return false;
-            const char* end = value + std::strlen(value);
-            const auto result = std::from_chars(value, end, sequence);
-            return result.ec == std::errc{} && result.ptr == end && sequence != 0;
-        }
-
         bool correct_host(httpd_req_t* request)
         {
             char host[32] = {};
@@ -145,9 +137,11 @@ namespace robot_remote
         {
             if (!correct_host(request)) return reply(request, "403 Forbidden", "Use the address on the LCD");
             httpd_resp_set_type(request, "text/html");
-            httpd_resp_set_hdr(request, "Content-Security-Policy",
+            char policy[256];
+            std::snprintf(policy, sizeof(policy),
                 "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
-                "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+                "connect-src 'self' wss://%s; frame-ancestors 'none'; base-uri 'none'; form-action 'none'", ap_host);
+            httpd_resp_set_hdr(request, "Content-Security-Policy", policy);
             return reply(request, "200 OK", dashboard_html);
         }
 
@@ -161,7 +155,7 @@ namespace robot_remote
             // A newly opened page takes over; an earlier page cannot retain control.
             portENTER_CRITICAL(&shared_lock);
             end_motion(false);
-            last_sequence = 0;
+            active_drive = nullptr;
             portEXIT_CRITICAL(&shared_lock);
             uint8_t random_bytes[16];
             esp_fill_random(random_bytes, sizeof(random_bytes));
@@ -202,55 +196,127 @@ namespace robot_remote
             return reply(request, "200 OK", body);
         }
 
+        void request_stop()
+        {
+            portENTER_CRITICAL(&shared_lock);
+            stop_requested = stop_pending = true;
+            end_motion(true);
+            portEXIT_CRITICAL(&shared_lock);
+        }
+
+        // If the socket is down, the dashboard can still request a motor stop.
         esp_err_t command_handler(httpd_req_t* request)
         {
             if (!authorised(request)) return reply(request, "403 Forbidden", "Reload the dashboard");
-            if (request->content_len != 1) return reply(request, "400 Bad Request", "One command required");
-            // Only a fresh press may start motion. A delayed renewal cannot restart it.
-            char press[2]{};
-            const bool new_press = httpd_req_get_hdr_value_str(
-                request, "X-Robot-Press", press, sizeof(press)) == ESP_OK && press[0] == '1';
             char value = 0;
-            if (httpd_req_recv(request, &value, 1) != 1) return ESP_FAIL;
-            if (!value || !std::strchr("FBLRNS", value))
-                return reply(request, "400 Bad Request", "Unknown command");
+            if (request->content_len != 1 || httpd_req_recv(request, &value, 1) != 1 || value != 'S')
+                return ESP_FAIL;
+            request_stop();
+            return reply(request, "202 Accepted", "Stop requested");
+        }
 
-            uint32_t sequence = 0;
-            if (value != 'S' && !read_sequence(request, sequence))
-                return reply(request, "400 Bad Request", "Command sequence required");
+        void free_drive(void* context)
+        {
+            auto* session = static_cast<DriveSession*>(context);
+            if (session == active_drive)
+            {
+                active_drive = nullptr;
+                portENTER_CRITICAL(&shared_lock);
+                end_motion(true);
+                portEXIT_CRITICAL(&shared_lock);
+            }
+            delete session;
+        }
 
+        // Echo the ESP clock so the browser can mark commands without synchronising clocks.
+        esp_err_t acknowledge(httpd_req_t* request, char result)
+        {
+            char text[24];
+            std::snprintf(text, sizeof(text), "%c%lld", result,
+                          static_cast<long long>(esp_timer_get_time() / 1000));
+            httpd_ws_frame_t frame{};
+            frame.type = HTTPD_WS_TYPE_TEXT;
+            frame.payload = reinterpret_cast<uint8_t*>(text);
+            frame.len = std::strlen(text);
+            return httpd_ws_send_frame(request, &frame);
+        }
+
+        esp_err_t drive_handler(httpd_req_t* request)
+        {
+            if (home_mode && !station_active.load()) return ESP_FAIL;
+            if (request->method == HTTP_GET)
+            {
+                char origin[40]{};
+                if (!correct_host(request) ||
+                    httpd_req_get_hdr_value_str(request, "Origin", origin, sizeof(origin)) != ESP_OK ||
+                    std::strcmp(origin, ap_origin) != 0 ||
+                    httpd_ws_get_fd_info(request->handle, httpd_req_to_sockfd(request)) != HTTPD_WS_CLIENT_WEBSOCKET)
+                    return ESP_FAIL;
+                request->sess_ctx = new (std::nothrow) DriveSession{};
+                request->free_ctx = free_drive;
+                return request->sess_ctx ? ESP_OK : ESP_ERR_NO_MEM;
+            }
+
+            auto* session = static_cast<DriveSession*>(request->sess_ctx);
+            char data[48]{};
+            httpd_ws_frame_t frame{};
+            frame.payload = reinterpret_cast<uint8_t*>(data);
+            if (!session || httpd_ws_recv_frame(request, &frame, sizeof(data) - 1) != ESP_OK ||
+                !frame.final || frame.type != HTTPD_WS_TYPE_TEXT || !frame.len ||
+                std::memchr(data, 0, frame.len)) return ESP_FAIL;
+
+            if (!session->authenticated)
+            {
+                if (!session_token[0] || frame.len != 32 || std::memcmp(data, session_token, 32))
+                    return ESP_FAIL;
+                session->authenticated = true;
+                active_drive = session;
+                portENTER_CRITICAL(&shared_lock);
+                end_motion(false);
+                portEXIT_CRITICAL(&shared_lock);
+                return acknowledge(request, 'K');
+            }
+            if (session != active_drive) return ESP_FAIL;
+            if (frame.len == 1)
+            {
+                if (data[0] == '?') return acknowledge(request, 'K');
+                if (data[0] == 'S')
+                {
+                    request_stop();
+                    return acknowledge(request, 'S');
+                }
+                if (data[0] != 'N') return ESP_FAIL;
+                portENTER_CRITICAL(&shared_lock);
+                end_motion(false);
+                portEXIT_CRITICAL(&shared_lock);
+                return acknowledge(request, 'K');
+            }
+
+            // P starts a press. H can only renew an existing hold on this ordered socket.
+            if (frame.len < 3 || (data[0] != 'P' && data[0] != 'H') ||
+                !std::strchr("FBLR", data[1])) return ESP_FAIL;
+            int64_t stamp = 0;
+            const auto parsed = std::from_chars(data + 2, data + frame.len, stamp);
+            if (parsed.ec != std::errc{} || parsed.ptr != data + frame.len || stamp <= 0)
+                return ESP_FAIL;
+            const char value = data[1];
             const int64_t now = esp_timer_get_time();
-            bool accepted = false;
+            const bool timely = stamp <= now / 1000 && now / 1000 - stamp <= 300;
             portENTER_CRITICAL(&shared_lock);
             expire_motion(now);
-            if (value == 'S')
+            const bool accepted = timely && !stop_requested && status_fresh(now) &&
+                latest_status.running && !latest_status.stopped && !latest_status.fault &&
+                (value != 'F' || !latest_status.forward_blocked) &&
+                (data[0] == 'P' || (!release_required && held_direction == value));
+            if (accepted)
             {
-                stop_requested = stop_pending = true;
-                end_motion(true);
-                accepted = true;
+                release_required = false;
+                held_direction = pending_direction = value;
+                motion_us = now;
             }
-            else if (!stop_requested && sequence > last_sequence)
-            {
-                // A newer release must win even if an older HTTP request arrives later.
-                last_sequence = sequence;
-                if (value == 'N')
-                {
-                    end_motion(false);
-                    accepted = true;
-                }
-                else if ((new_press || (!release_required && held_direction == value)) &&
-                         status_fresh(now) && latest_status.running &&
-                         !latest_status.fault && (value != 'F' || !latest_status.forward_blocked))
-                {
-                    release_required = false;
-                    held_direction = pending_direction = value;
-                    motion_us = now;
-                    accepted = true;
-                }
-            }
+            else end_motion(true);
             portEXIT_CRITICAL(&shared_lock);
-            return reply(request, accepted ? "202 Accepted" : "409 Conflict",
-                         accepted ? "Command accepted" : "Movement unavailable; release and press again");
+            return acknowledge(request, accepted ? 'K' : 'X');
         }
 
         esp_err_t scan_handler(httpd_req_t* request)
@@ -611,19 +677,27 @@ namespace robot_remote
             config.task_priority = 1;
             config.core_id = 0;
             config.stack_size = 10240;
-            config.max_open_sockets = 2;
+            config.max_open_sockets = 3; // One drive socket plus dashboard HTTPS requests.
             config.lru_purge_enable = true;
             config.recv_wait_timeout = 1;
             config.send_wait_timeout = 1;
             const esp_err_t result = httpd_ssl_start(&server, &tls);
             if (result != ESP_OK) { server = nullptr; return result; }
             const httpd_uri_t routes[] = {
-                {.uri = "/", .method = HTTP_GET, .handler = page_handler, .user_ctx = nullptr},
-                {.uri = "/session", .method = HTTP_GET, .handler = session_handler, .user_ctx = nullptr},
-                {.uri = "/poll", .method = HTTP_POST, .handler = poll_handler, .user_ctx = nullptr},
-                {.uri = "/networks", .method = HTTP_POST, .handler = scan_handler, .user_ctx = nullptr},
-                {.uri = "/settings", .method = HTTP_POST, .handler = settings_handler, .user_ctx = nullptr},
-                {.uri = "/command", .method = HTTP_POST, .handler = command_handler, .user_ctx = nullptr}
+                {.uri = "/", .method = HTTP_GET, .handler = page_handler, .user_ctx = nullptr, .is_websocket = false,
+                 .handle_ws_control_frames = false, .supported_subprotocol = nullptr},
+                {.uri = "/session", .method = HTTP_GET, .handler = session_handler, .user_ctx = nullptr, .is_websocket = false,
+                 .handle_ws_control_frames = false, .supported_subprotocol = nullptr},
+                {.uri = "/poll", .method = HTTP_POST, .handler = poll_handler, .user_ctx = nullptr, .is_websocket = false,
+                 .handle_ws_control_frames = false, .supported_subprotocol = nullptr},
+                {.uri = "/networks", .method = HTTP_POST, .handler = scan_handler, .user_ctx = nullptr, .is_websocket = false,
+                 .handle_ws_control_frames = false, .supported_subprotocol = nullptr},
+                {.uri = "/settings", .method = HTTP_POST, .handler = settings_handler, .user_ctx = nullptr, .is_websocket = false,
+                 .handle_ws_control_frames = false, .supported_subprotocol = nullptr},
+                {.uri = "/drive", .method = HTTP_GET, .handler = drive_handler, .user_ctx = nullptr, .is_websocket = true,
+                 .handle_ws_control_frames = false, .supported_subprotocol = nullptr},
+                {.uri = "/command", .method = HTTP_POST, .handler = command_handler, .user_ctx = nullptr, .is_websocket = false,
+                 .handle_ws_control_frames = false, .supported_subprotocol = nullptr}
             };
             for (const httpd_uri_t& route : routes)
             {

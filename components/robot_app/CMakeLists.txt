@@ -7,6 +7,7 @@ idf_component_register(
         robot_hardware
         robot_control
         robot_remote
+        robot_telemetry
         esp_app_format
         esp_timer
         freertos

@@ -29,6 +29,7 @@ details [hidden]{display:none}
 </style>
 <h1>Elektor Robot</h1>
 <p id="state" role="status">Connecting…</p>
+<small id="driveStatus">Connecting to drive controls…</small>
 <dl>
 <dt>Tilt</dt><dd id="tilt">—</dd>
 <dt>Motor supply</dt><dd id="voltage">—</dd>
@@ -63,7 +64,11 @@ details [hidden]{display:none}
 <script>
 'use strict';
 let token = '';
-let sequence = 0;
+let socket = null;
+let stamp = '';
+let lastReply = 0;
+let retryAfter = 0;
+let stopTimer = 0;
 let snapshot = null;
 let held = null;
 let stopping = false;
@@ -114,7 +119,7 @@ async function configure(action) {
         switching = true;
         state.textContent = 'Wi-Fi switching · motors stopped';
         message.textContent = 'Check the LCD for the result and new address.';
-        result.textContent = 'Wait up to 10 seconds. Join the network on the LCD and open the address shown. For a new Elektor password, forget the old network and scan again.';
+        result.textContent = 'Allow up to 20 seconds for home Wi-Fi, then a few seconds for fallback. Join the network on the LCD and open the address shown. For a new Elektor password, forget the old network and scan again.';
     } catch (error) {
         result.textContent = error.message + ' Check the LCD if disconnected.';
     } finally {
@@ -127,11 +132,13 @@ for (const [id, action] of [['scan','scan'],['join','J'],['forget','F'],['rotate
     byId(id).onclick = () => configure(action);
 
 function canDrive(direction) {
-    return !stopping && snapshot?.fresh && snapshot.running && !snapshot.fault &&
+    return !!stamp && !stopping && !snapshot?.stopped && snapshot?.fresh && snapshot.running && !snapshot.fault &&
         !(direction === 'F' && snapshot.forward_blocked);
 }
 
 function updateControls() {
+    byId('driveStatus').textContent = snapshot?.stopped ? 'Drive disabled' :
+        stamp ? 'Drive connected · WSS' : 'Drive disconnected';
     for (const button of buttons) {
         button.disabled = !canDrive(button.dataset.direction);
     }
@@ -140,22 +147,33 @@ function updateControls() {
     stop.disabled = !token || stopping || Boolean(snapshot?.stopped);
 }
 
-async function request(path, body, timeout = 900, newPress = false) {
+async function request(path, body, timeout = 900) {
     const headers = {'X-Robot-Token': token};
-    if (path === '/command' && body !== 'S') {
-        if (newPress) headers['X-Robot-Press'] = '1';
-        headers['X-Robot-Sequence'] = String(++sequence);
-    }
     const abort = new AbortController();
     const timer = setTimeout(() => abort.abort(), timeout);
     try {
         const response = await fetch(path, {
             method: 'POST', headers, body, cache: 'no-store', signal: abort.signal
         });
+        if (response.status === 403) {
+            token = '';
+            disconnectDrive();
+        }
         if (!response.ok) throw new Error(await response.text());
         return response;
     } finally {
         clearTimeout(timer);
+    }
+}
+
+function sendDrive(value) {
+    if (!stamp || socket?.readyState !== WebSocket.OPEN) return false;
+    try {
+        socket.send(value);
+        return true;
+    } catch {
+        disconnectDrive();
+        return false;
     }
 }
 
@@ -165,26 +183,74 @@ function release() {
     held = null;
     clearTimeout(press.timer);
     press.button.classList.remove('holding');
-    request('/command', 'N', 300).catch(() => {});
+    sendDrive('N');
 }
 
-async function renew(press, newPress = false) {
+function disconnectDrive() {
+    const old = socket;
+    socket = null;
+    stamp = '';
+    release();
+    retryAfter = performance.now() + 1000;
+    old?.close();
+    updateControls();
+}
+
+function maintainDrive() {
+    if (!token || document.hidden || busy || snapshot?.stopped || stopping) return;
+    const now = performance.now();
+    if (socket) {
+        if (now - lastReply > (stamp ? 450 : 5000)) disconnectDrive();
+        else if (stamp && !held && !socket.bufferedAmount) sendDrive('?');
+        return;
+    }
+    if (now < retryAfter) return;
+    lastReply = now;
+    let ws;
+    try {
+        ws = new WebSocket('wss://' + location.host + '/drive');
+    } catch {
+        disconnectDrive();
+        return;
+    }
+    socket = ws;
+    ws.onopen = () => {
+        if (socket === ws) ws.send(token);
+    };
+    ws.onclose = ws.onerror = () => {
+        if (socket === ws) disconnectDrive();
+    };
+    ws.onmessage = event => {
+        if (socket !== ws) return;
+        if (!/^[KXS][0-9]+$/.test(event.data)) return disconnectDrive();
+        lastReply = performance.now();
+        const first = !stamp;
+        stamp = event.data.slice(1);
+        if (event.data[0] === 'X') {
+            release();
+            message.textContent = 'Movement unavailable. Release and press again.';
+        } else if (event.data[0] === 'S') {
+            clearTimeout(stopTimer);
+            message.textContent = 'Motor stop requested.';
+        }
+        if (first) updateControls();
+    };
+}
+
+function renew(press, newPress = false) {
     if (held !== press) return;
-    if (document.hidden || !canDrive(press.direction)) {
+    if (document.hidden || !canDrive(press.direction) || performance.now() - lastReply > 300) {
         release();
         return;
     }
-    try {
-        await request('/command', press.direction, 300, newPress);
-        if (held === press) {
-            press.timer = setTimeout(() => renew(press), 120);
-        }
-    } catch (error) {
-        if (held === press) {
-            message.textContent = error.message;
+    // Never build up a queue of renewals behind a slow network.
+    if (newPress || !socket.bufferedAmount) {
+        if (!sendDrive((newPress ? 'P' : 'H') + press.direction + stamp)) {
             release();
+            return;
         }
     }
+    press.timer = setTimeout(() => renew(press), 50);
 }
 
 function startHold(button, input, identifier) {
@@ -233,18 +299,15 @@ window.addEventListener('pointercancel', releasePointer);
 window.addEventListener('touchend', releaseTouch, true);
 window.addEventListener('touchcancel', releaseTouch, true);
 window.addEventListener('blur', release);
-window.addEventListener('pagehide', release);
+window.addEventListener('pagehide', () => { release(); disconnectDrive(); });
 document.addEventListener('visibilitychange', () => {
-    if (document.hidden) release();
+    if (document.hidden) { release(); disconnectDrive(); }
 });
 document.addEventListener('selectionchange', () => {
     if (held && window.getSelection()?.type === 'Range') release();
 });
 
-stop.addEventListener('click', async () => {
-    stopping = true;
-    release();
-    updateControls();
+async function fallbackStop() {
     try {
         await request('/command', 'S');
         message.textContent = 'Motor stop requested.';
@@ -253,15 +316,26 @@ stop.addEventListener('click', async () => {
         message.textContent = error.message;
         updateControls();
     }
+}
+
+stop.addEventListener('click', () => {
+    stopping = true;
+    release();
+    updateControls();
+    if (sendDrive('S')) stopTimer = setTimeout(fallbackStop, 300);
+    else fallbackStop();
 });
 
 async function poll() {
-    if (!document.hidden && !busy) {
+    if (!document.hidden && !busy && token) {
         try {
-            const pressAtPoll = held;
             const response = await request('/poll');
             snapshot = await response.json();
-            if (held && ((held === pressAtPoll && snapshot.release_required) || !canDrive(held.direction))) release();
+            if (held && !canDrive(held.direction)) release();
+            if (snapshot.stopped) {
+                clearTimeout(stopTimer);
+                if (socket) disconnectDrive();
+            }
             if (!snapshot.fresh) state.textContent = 'Waiting for balance readings';
             else if (snapshot.fault) state.textContent = 'Motor stop error — cut power';
             else if (snapshot.stopped) state.textContent = 'Motors stopped — reset to resume';
@@ -296,6 +370,8 @@ async function initialise() {
         byId('mode').textContent = home ? 'Connected via home Wi-Fi' : 'Connected directly to Elektor-Robot';
         token = await response.text();
         message.textContent = '';
+        maintainDrive();
+        setInterval(maintainDrive, 150);
         poll();
     } catch (error) {
         state.textContent = 'Cannot connect';

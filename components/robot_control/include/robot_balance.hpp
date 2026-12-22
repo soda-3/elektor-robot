@@ -17,6 +17,11 @@ namespace robot_control
         double right_multiplier = 1.01;
     };
 
+    struct PidTerms
+    {
+        double p, i, d, output;
+    };
+
     class BalancePid
     {
     public:
@@ -24,8 +29,10 @@ namespace robot_control
             : previous_pitch_deg_(initial_pitch_deg) {}
 
         double update(double pitch_deg, double target_deg);
+        const PidTerms& terms() const { return terms_; }
 
     private:
+        PidTerms terms_{};
         double integral_ = 0.0;
         double previous_pitch_deg_;
     };

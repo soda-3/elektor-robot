@@ -1,4 +1,5 @@
 #include "robot_app.hpp"
+#include "robot_telemetry.hpp"
 #include "robot_balance.hpp"
 #include "robot_motor_calibration.hpp"
 #include "robot_remote.hpp"
@@ -29,7 +30,15 @@ namespace robot_app
 {
     namespace
     {
+        // Set to true to restore automatic forward blocking.
+        constexpr bool obstacle_protection_enabled = false;
         std::atomic<bool> forward_blocked{true};
+
+        bool forward_drive_blocked()
+        {
+            return obstacle_protection_enabled && forward_blocked.load();
+        }
+
         std::atomic<char> drive_trace{'N'};
 
         void monitor_forward_distance(void*)
@@ -41,7 +50,7 @@ namespace robot_app
             if (result != ESP_OK)
             {
                 forward_blocked.store(true);
-                ESP_LOGW("robot_app", "Ultrasonic setup failed (%s); forward drive blocked",
+                ESP_LOGW("robot_app", "Ultrasonic setup failed (%s)",
                          esp_err_to_name(result));
                 vTaskDelete(nullptr);
                 return;
@@ -80,8 +89,8 @@ namespace robot_app
                 {
                     blocked = obstacle;
                     forward_blocked.store(blocked);
-                    ESP_LOGI("robot_app", "Forward drive %s at %.1f cm",
-                             blocked ? "blocked" : "clear", distance_cm);
+                    ESP_LOGI("robot_app", "Front obstacle %s at %.1f cm",
+                             blocked ? "detected" : "clear", distance_cm);
                 }
             }
         }
@@ -227,6 +236,7 @@ namespace robot_app
                     if (robot_hardware::read_supply_voltage(volts, 5) != ESP_OK)
                         volts = 0.0f;
                     robot_remote::update_supply_voltage(volts);
+                    robot_telemetry::voltage(volts);
                     next_read_us = now + 1000000;
                 }
 
@@ -311,7 +321,7 @@ namespace robot_app
                 // Match the Arduino loop: compute while waiting, and read the FIFO on a data-ready edge.
                 while (!more_packets && !robot_hardware::imu_dmp_interrupt_pending())
                 {
-                    if (direction == DriveDirection::Forward && forward_blocked.load())
+                    if (direction == DriveDirection::Forward && forward_drive_blocked())
                     {
                         if (phone_driving) robot_remote::block_phone_forward();
                         direction = DriveDirection::Neutral;
@@ -320,7 +330,9 @@ namespace robot_app
                     }
 
                     const int64_t now_ms = esp_timer_get_time() / 1000;
-                    if (now_ms - last_pid_ms >= pid_period_ms)
+                    const bool pid_due = now_ms - last_pid_ms >= pid_period_ms;
+                    double used_target = target;
+                    if (pid_due)
                     {
                         if (dashboard_ready)
                         {
@@ -344,7 +356,7 @@ namespace robot_app
                                 phone_driving = false;
                                 drive_trace.store('N', std::memory_order_relaxed);
                             }
-                            else if (command == 'F' && forward_blocked.load())
+                            else if (command == 'F' && forward_drive_blocked())
                             {
                                 robot_remote::block_phone_forward();
                             }
@@ -362,7 +374,7 @@ namespace robot_app
                         {
                             robot_remote::Status status{};
                             status.running = true;
-                            status.forward_blocked = forward_blocked.load();
+                            status.forward_blocked = forward_drive_blocked();
                             status.tilt_deg = static_cast<float>(
                                 latest_pitch - robot_control::drive_target(DriveDirection::Neutral, target));
                             robot_remote::update_status(status);
@@ -402,12 +414,15 @@ namespace robot_app
                         const double pid_target = direction == DriveDirection::Neutral
                             ? robot_control::drive_target(direction, target) + speed_correction_deg
                             : target;
+                        used_target = pid_target;
                         output = pid.update(latest_pitch, pid_target);
                         last_pid_ms = now_ms;
                     }
                     target = robot_control::drive_target(direction, target);
                     const auto pwm = robot_control::balance_motor_pwm(output, direction, calibration);
                     robot_hardware::set_motor_pwm(-pwm.right, pwm.left);
+                    if (pid_due && last_pitch_ms >= 0 && now_ms - last_pitch_ms <= maximum_status_pitch_age_ms)
+                        robot_telemetry::sample(latest_pitch, used_target, pwm.left, pwm.right, direction, pid.terms());
                 }
 
                 // A failed transfer leaves the last pitch in use. Overflow triggers a FIFO reset.
@@ -534,12 +549,14 @@ namespace robot_app
         else if (motor_calibration != ESP_ERR_NVS_NOT_FOUND)
             ESP_LOGW("robot_app", "Motor calibration unavailable (%s). Using Elektor defaults.",
                      esp_err_to_name(motor_calibration));
+        if (!obstacle_protection_enabled)
+            ESP_LOGW("robot_app", "TEST MODE: automatic forward blocking disabled");
         // The balance loop runs on CPU 1 in this firmware configuration.
         if (xTaskCreatePinnedToCore(monitor_forward_distance, "wall_sensor", 4096,
                                     nullptr, tskIDLE_PRIORITY + 1, nullptr, 0) != pdPASS)
         {
             forward_blocked.store(true);
-            ESP_LOGW("robot_app", "Ultrasonic task unavailable; forward drive blocked");
+            ESP_LOGW("robot_app", "Ultrasonic task unavailable");
         }
 
         // This task outlives app_main after a dashboard stop.
@@ -551,6 +568,7 @@ namespace robot_app
             robot_hardware::show_status("Status unavailable", "Unknown", 0.0f);
             ESP_LOGW("robot_app", "Live status task unavailable");
         }
+        if (encoders_ready) robot_telemetry::start();
         run_balance(calibration, remote_result == ESP_OK);
     }
 }

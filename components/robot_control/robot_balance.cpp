@@ -21,7 +21,10 @@ namespace robot_control
         integral_ = std::clamp(integral_ + ki * error, -limit, limit);
         const double input_change = pitch_deg - previous_pitch_deg_;
         previous_pitch_deg_ = pitch_deg;
-        return std::clamp(kp * error + integral_ - kd * input_change, -limit, limit);
+        const double output = std::clamp(kp * error + integral_ - kd * input_change, -limit, limit);
+        // Signed contributions for this exact update, before the motor mapping.
+        terms_ = {kp * error, integral_, -kd * input_change, output};
+        return output;
     }
 
     double drive_target(DriveDirection direction, double previous_target_deg)
