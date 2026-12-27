@@ -1,14 +1,21 @@
 # Elektor Robot
 
-C++ firmware for the Elektor Mini-Wheelie on the ESP32-S3. The robot balances automatically and accepts drive commands from a phone over home Wi-Fi, its own access point, or from a USB serial monitor.
+ESP-IDF 5.5.1 C++ firmware for the ESP32-S3 Elektor Mini-Wheelie. The robot balances using an MPU6050 and a pitch PID. A phone dashboard sends drive commands over secure WebSockets (WSS). Wheel encoders adjust the requested lean, and PlotJuggler can display live telemetry over home Wi-Fi.
 
-**Balancing starts automatically after calibration, network startup and DMP setup.** For bench work, secure the chassis with both wheels clear of the surface. USB alone can power the wheels on this robot. Disconnect USB and switch off the battery to remove power completely.
+> **Before powering on**
+> Balancing starts automatically after calibration, network startup and IMU setup. Secure the chassis with both wheels raised for bench work. USB alone can turn the wheels. To remove power completely, switch off the battery and disconnect USB.
+>
+> **Driving limits**
+> Automatic obstacle blocking is disabled. The motors do not shut down automatically after a fall. A sustained Forward or Reverse command can accelerate the robot until it falls. Use short presses in a clear area and keep the power switch accessible.
 
 ## Phone controls
 
-1. On first boot, forget any old **Elektor-Robot** entry on the phone. Scan the LCD Wi-Fi QR code to join the WPA2 access point. Stay connected even if the phone reports no internet. One device can join at a time.
-2. Open [the direct dashboard](http://192.168.4.1) or use the address on the LCD. The QR joins Wi-Fi only. A replacement phone can scan the same code after the old phone disconnects.
-3. Hold one arrow to drive or turn. Release it to return to neutral balance. Allow space for slowing down. Opening a new dashboard takes over the session and cancels the previous hold.
+1. **Home Wi-Fi** — Join the same network as the robot. Open the HTTPS address shown on its LCD.
+2. **Direct connection** — If the robot shows a QR code, scan it to join the WPA2 **Elektor-Robot** access point (AP). Stay connected even without internet access. Open [https://192.168.4.1](https://192.168.4.1). The QR code joins Wi-Fi only. The AP accepts one device at a time.
+3. Verify the certificate as described under [Credentials and build](#credentials-and-build). Wait for the dashboard to report a drive connection.
+4. Hold one arrow to move or turn. Release to return to **neutral balance**. The robot needs space to slow down. Opening another dashboard takes over the session and cancels the previous hold.
+
+**STOP MOTORS** disables both motors and ends balancing. Support the chassis first. Reset the ESP32 to resume. A neutral command keeps balancing active.
 
 ### Wi-Fi setup
 
@@ -19,21 +26,19 @@ Support the robot and press **STOP MOTORS** before opening **Wi-Fi settings**. C
 - **Generate new Elektor password** replaces the random 16-character AP password. In AP mode, forget the old phone entry and scan the new QR. In home mode, the new QR becomes visible next time AP mode starts.
 - The home dashboard has **no login**. Anyone with network access to the robot can drive, stop motors or change Wi-Fi settings. Use a trusted LAN without isolation between the phone and robot. Do not expose the dashboard to the internet.
 
-At normal startup the network task makes one attempt with saved credentials, allowing up to ten seconds for an address. Otherwise it starts Elektor-Robot. The dashboard must start before balancing. No phone is required. If the router drops during use, the phone command returns to neutral and balancing continues. The AP stays active until reboot or a manual change. The robot does not poll for the router.
+At startup the robot allows up to 20 seconds to join the saved home network and obtain an IP address. If there is no saved network or the connection fails, it starts the AP. The dashboard server must start before balancing. No phone connection is required. If the home link drops, the robot cancels phone motion and switches to the AP. It stays there until reset or a manual network change.
 
 ### Credentials and build
 
-This version uses the original ESP-IDF single large app layout and stores Wi-Fi settings in the default NVS partition. The first boot creates a fresh Elektor password and removes the old AP password entry. IMU and motor calibration are left alone. Passwords are stored unencrypted. Anyone with a full flash dump could read them. Keep dumps and the LCD QR private. If you tried the separate encrypted partition build, this version neither imports nor wipes its old data. Set up home Wi-Fi again.
+The single large app layout uses the default NVS partition for Wi-Fi settings and calibration. The AP password is generated on first use. Wi-Fi credentials are stored unencrypted in flash. Keep the LCD QR code, flash dumps and firmware binaries private. A normal application flash preserves the stored calibration and credentials.
 
-The build uses OpenSSL to create a self-signed HTTPS certificate and private key in the build directory. Keep the build output and firmware binary private. The browser may warn about the certificate on home Wi-Fi. Check its SHA-256 fingerprint against this local command before trusting it. If you cannot verify it, use the direct AP on a trusted device. Rebuilding from a clean build directory generates another certificate.
+Both network modes serve HTTPS with a self-signed certificate. OpenSSL generates the certificate and private key in the build directory. A clean build can change the certificate. Before entering credentials, compare the browser certificate fingerprint with the one from the build you flashed.
 
 ```bash
 openssl x509 -in build/esp-idf/robot_remote/robot_cert.pem -noout -fingerprint -sha256
 ```
 
-The direct AP uses HTTP inside the password-protected wireless link. Only enter home credentials while connected directly to your robot or through a verified home HTTPS connection.
-
-The phone renews a held command. The robot requests neutral when the Wi-Fi client disconnects or a held command goes 450 ms without renewal. Press **STOP MOTORS** to disable both motors. Support the robot first because it will lose balance. Reset the ESP32 to resume.
+The browser renews a held command over WSS at `/drive`. If the connection closes or renewals lapse for 450 ms, the firmware requests neutral. Status polling and Wi-Fi settings use HTTPS separately. The project requires `CONFIG_HTTPD_WS_SUPPORT=y` in `sdkconfig`. Bluetooth and Dabble are outside this build.
 
 ### Dashboard and LCD
 
@@ -48,9 +53,7 @@ The dashboard polls about every 300 ms. A dash means the reading is unavailable.
 
 ### Front obstacle detection
 
-The robot cancels forward drive at **50 cm or closer**. After a block, it allows forward drive again at **60 cm or farther**. Between those thresholds it keeps its previous state. Release and press Forward again after an obstacle clears.
-
-The sensor faces forward. The robot still needs space to slow down, and balance corrections can move it toward an obstacle. Reverse has no distance protection. If a measurement fails or is at least 500 ms old, the phone clears the distance. A failed measurement leaves the previous drive permission in effect. Treat an unavailable distance as unknown clearance.
+**Distance display only.** The front ultrasonic task still measures distance. The 50 cm detection and 60 cm clearance thresholds are used for sensor state and logging. With `obstacle_protection_enabled = false` in `components/robot_app/robot_app.cpp`, these thresholds do not cancel driving commands. An allowed command does not indicate a clear path. There is no rear sensor.
 
 ## Hardware
 
@@ -129,31 +132,73 @@ Secure the robot with both wheels raised. Select **M** during startup, then turn
 | `L 65` or `R 65` | Test whether one wheel starts. Use a negative value for reverse. |
 | `R 65 50` | Start the right wheel at 65 and check whether it keeps turning at 50. This test does not save a separate holding value. |
 | `C 255 255` | Compare both wheels. Use the steady counts per second to compare speed. |
-| `W 65 255 255` | Save a minimum of 65 and equal wheel factors. These are the tested robot's settings. |
+| `W 65 255 255` | Example that saves a minimum of 65 and equal wheel factors. This overwrites the current calibration. |
 | `S` | Cancel the current calibration run |
 | `Q` | Exit calibration with motors off. Switch off the battery and reset to return to normal startup. |
+
+The tested robot loads **minimum PWM 65, left multiplier 0.920 and right multiplier 1.000** from NVS. These values are specific to this robot. Confirm them in the startup log after flashing. A Git checkout alone cannot reproduce another robot’s NVS settings.
 
 ## Balance and drive
 
 | Serial key | Action |
 | --- | --- |
-| **F** | Drive forward |
-| **B** | Drive backward |
-| **L** | Turn left |
-| **R** | Turn right after startup |
-| **N** | Return to upright balance |
+| **F** / **B** | Forward / reverse |
+| **L** / **R** | Turn left / right after startup |
+| **N** | Return to neutral balance |
 
-Serial commands stay active until replaced or cancelled. Send **N** to return to neutral. The phone uses hold-to-drive controls.
+Serial directions stay active until replaced or cancelled. Send **N** to return to neutral. The phone’s 450 ms renewal timeout applies only to phone commands.
 
-GPIO 6 signals new MPU6050 MotionApps 2.0 packets. The balance loop runs on core 1 with a 10 ms PID interval and gains Kp = 22, Ki = 40 and Kd = 2. The motors use 1 kHz, 8-bit PWM. Core 0 handles the ultrasonic and live status tasks.
+GPIO 6 signals new MotionApps 2.0 packets from the MPU6050 digital motion processor (DMP). Core 1 runs the balance loop with a 10 ms PID interval. Core 0 handles the front sensor, live status and telemetry. The motors use 1 kHz, 8-bit PWM.
 
-| Command | Controller behavior |
+| Setting | Tested value |
 | --- | --- |
-| Neutral | Target 178°. Every 50 ms the average wheel speed adjusts the target by −0.02° per RPM, limited to ±1°. |
-| Forward / Reverse | Fixed targets of 179° and 177°. Holding a direction can increase speed. |
-| Phone Left / Right | Start at the neutral angle and apply opposite 40-count steering adjustments before the calibrated motor minimum. |
+| Balance gains | Kp 22, Ki 40, Kd 2 |
+| Upright reference | 178° |
+| Forward / reverse base target | 180° / 176° |
+| Encoder update interval | 50 ms |
+| Speed correction | −0.02° per average wheel RPM, limited to ±1° |
+| Phone steering | Start at 178° and apply opposite 40-count adjustments before motor calibration |
 
-The firmware uses the last pitch after a failed IMU read and resets the FIFO on overflow. There is no automatic fall shutdown. Keep the physical power controls accessible.
+### How encoder feedback affects motion
+
+The controller averages signed left and right wheel speeds. In Neutral, Forward and Reverse, it adds the same correction to the base target. Turning clears the correction. The pitch PID converts the difference between target and measured pitch into a motor command. Steering, minimum PWM and wheel multipliers are applied separately.
+
+```text
+mean_rpm   = (left_rpm + right_rpm) / 2
+correction = clamp(-0.02 × mean_rpm, -1°, +1°)
+target     = base_target + correction
+```
+
+| Example | Base | Correction | PID target |
+| --- | ---: | ---: | ---: |
+| Stationary in neutral | 178° | 0° | 178° |
+| Forward at +30 RPM | 180° | −0.6° | 179.4° |
+| Release at +30 RPM | 178° | −0.6° | 177.4° |
+| Reverse at −30 RPM | 176° | +0.6° | 176.6° |
+
+**50 RPM is the correction threshold, not a speed limit.** Above +50 RPM, holding Forward still requests 179°, one degree ahead of upright. The equivalent reverse target is 177°. The controller does not track a requested RPM. If an encoder read fails, the correction clears and the base target remains active.
+
+The firmware keeps the last pitch after a failed IMU read and resets the FIFO on overflow. If the robot falls, the wheels may keep spinning. Disconnect power before handling it.
+
+## PlotJuggler telemetry
+
+The robot streams JSON over UDP on home Wi-Fi when encoders are available. The sender runs independently of the balance loop and uses the latest queued sample. Its nominal period is 20 ms. It does not stream in AP mode.
+
+1. Check `destination` and `port` in [robot_telemetry.cpp](components/robot_telemetry/robot_telemetry.cpp). The tested receiver was `192.168.1.147:9870`. Set the receiver address to your computer’s LAN address and rebuild if it differs.
+2. On the receiving computer, start PlotJuggler. With the ROS 2 package installed, run `ros2 run plotjuggler plotjuggler`.
+3. Select **UDP Server**, choose JSON and listen on port **9870**. Allow incoming UDP on that port from the robot.
+4. Start streaming before loading a saved layout so the series names are available. For longer runs, increase the buffer before testing and export the recording to CSV.
+
+| Plot | Fields | Interpretation |
+| --- | --- | --- |
+| Direction | `command` | Neutral 0, Forward +1, Reverse −1, Left −2, Right +2 |
+| Balance | `tilt`, `target` | Degrees relative to 178°. A displayed target of +2° means 180° internally. |
+| PID | `pid_p`, `pid_i`, `pid_d`, `pid_output` | Signed contributions and limited output before motor mapping |
+| Motors | `pwm_left`, `pwm_right` | Signed commands after steering and calibration |
+| Wheel speed | `rpm_left`, `rpm_right` | Independently sampled encoder speeds. Instantaneous values can differ from the 50 ms control estimate. |
+| Power | `voltage` | Motor supply in volts |
+
+The command trace shows the direction accepted by the controller. Compare it with wheel RPM to check actual wheel response.
 
 ## Project structure
 
@@ -163,7 +208,8 @@ The firmware uses the last pitch after a failed IMU read and resets the FIFO on 
 | `components/robot_app/` | Startup, calibration, drive commands and background tasks |
 | `components/robot_hardware/` | Board pins, sensors, motors and LCD |
 | `components/robot_control/` | Balance PID, steering and wheel-speed estimation |
-| `components/robot_remote/` | Wi-Fi management, credential storage, web endpoints and phone dashboard |
+| `components/robot_remote/` | Wi-Fi management, credential storage, HTTPS dashboard and WSS driving |
+| `components/robot_telemetry/` | UDP JSON sender for PlotJuggler |
 | `.devcontainer/` | VS Code container configuration |
 
 ## Configuration and versioning
@@ -179,13 +225,14 @@ Build output, downloaded managed components, and original firmware backups are e
 
 ## Validation
 
-The new networking changes still require testing on hardware. Flash the full project including the partition table. Do not erase flash. With the wheels secured clear of the bench, verify the calibration loads, AP QR works and STOP MOTORS disables drive. Check a wrong password, a successful join, reboot with the router available, router loss and fallback. Verify no automatic switch back, then forget home Wi-Fi, rotate the AP password and confirm it survives reset.
+The tested robot balanced independently and responded to phone commands. Short Forward and Reverse presses worked better with the ±2° base offset and ±1° encoder correction than with the smaller offsets tested. Prolonged driving can still cause a fall.
 
-### Earlier firmware
+After flashing, check the following before floor testing.
 
-The robot has completed unsupported balance and phone driving tests. Live voltage and LCD status were verified on the robot. To check the front distance display after flashing, support the robot with both wheels raised and move a flat target in front of the sensor. Start at 70 cm, move to 45 cm, then 55 cm, then back to 70 cm. Expect Allowed, Blocked, Blocked, then Allowed. Compare the displayed distance with a ruler measured from the sensor face.
-
-Forward and reverse speed regulation remains future work.
+1. With wheels raised, confirm the stored IMU offsets and motor calibration load, and verify the dashboard address and telemetry destination in the serial log.
+2. Verify the LCD and command trace follow short arrow presses and return to neutral on release. Confirm that disconnecting the dashboard cancels a held command.
+3. Support the chassis and test **STOP MOTORS**. Reset to resume.
+4. Test on battery power with USB disconnected in an open area. Start in neutral, then use brief Forward and Reverse presses. Check that speed decreases on release. Stop the test if the robot accelerates unexpectedly.
 
 ## License
 

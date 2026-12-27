@@ -32,8 +32,10 @@ namespace robot_control
         switch (direction)
         {
             case DriveDirection::Neutral: return 178.0;
-            case DriveDirection::Forward: return 179.0;
-            case DriveDirection::Reverse: return 177.0;
+            //case DriveDirection::Forward: return 179.0;
+            //case DriveDirection::Reverse: return 177.0;
+            case DriveDirection::Forward: return 180.0;
+            case DriveDirection::Reverse: return 176.0;
             case DriveDirection::Left:
             case DriveDirection::Right: return previous_target_deg;
         }

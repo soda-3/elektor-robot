@@ -380,7 +380,10 @@ namespace robot_app
                             robot_remote::update_status(status);
                             last_status_ms = now_ms;
                         }
-                        if (direction != DriveDirection::Neutral)
+                        // Keep the same speed estimate through Forward, Reverse and Neutral.
+                        const bool turning = direction == DriveDirection::Left ||
+                                             direction == DriveDirection::Right;
+                        if (turning)
                         {
                             last_speed_ms = 0;
                             speed_correction_deg = 0.0;
@@ -411,7 +414,7 @@ namespace robot_app
                             }
                         }
 
-                        const double pid_target = direction == DriveDirection::Neutral
+                        const double pid_target = !turning
                             ? robot_control::drive_target(direction, target) + speed_correction_deg
                             : target;
                         used_target = pid_target;
