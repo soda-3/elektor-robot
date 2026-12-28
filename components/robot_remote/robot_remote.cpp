@@ -28,14 +28,8 @@ extern const char dashboard_html[] asm("_binary_robot_dashboard_html_start");
 
 #include "robot_ota.hpp"
 #include "esp_app_desc.h"
-#include "nvs.h"
-#ifndef ROBOT_RELEASE
-extern const uint8_t cert_start[] asm("_binary_robot_cert_pem_start");
-extern const uint8_t cert_end[] asm("_binary_robot_cert_pem_end");
-extern const uint8_t key_start[] asm("_binary_robot_key_pem_start");
-extern const uint8_t key_end[] asm("_binary_robot_key_pem_end");
+#include "https_identity.hpp"
 
-#endif
 namespace robot_remote
 {
     namespace
@@ -682,42 +676,11 @@ namespace robot_remote
             return robot_ota::handle(req);
         }
 
-        // Only a local USB build provisions the device key. Release binaries have no key.
-        struct Identity {
-            uint8_t cert[1024], key[512];
-            uint32_t cert_size, key_size;
-        };
         static Identity identity{};
-        esp_err_t load_identity()
-        {
-            nvs_handle_t n;
-            esp_err_t err = nvs_open_from_partition("identity", "https", NVS_READWRITE, &n);
-            if (err != ESP_OK) return err;
-            size_t len = sizeof identity;
-            err = nvs_get_blob(n, "pair", &identity, &len);
-#ifndef ROBOT_RELEASE
-            if (err == ESP_ERR_NVS_NOT_FOUND) {
-                identity.cert_size = cert_end - cert_start;
-                identity.key_size = key_end - key_start;
-                if (identity.cert_size <= sizeof identity.cert && identity.key_size <= sizeof identity.key) {
-                    std::memcpy(identity.cert, cert_start, identity.cert_size);
-                    std::memcpy(identity.key, key_start, identity.key_size);
-                    err = nvs_set_blob(n, "pair", &identity, sizeof identity);
-                    if (err == ESP_OK) err = nvs_commit(n);
-                    len = sizeof identity;
-                }
-            }
-#endif
-            nvs_close(n);
-            if (err != ESP_OK) return err;
-            return len == sizeof identity && identity.cert_size && identity.key_size &&
-                identity.cert_size <= sizeof identity.cert && identity.key_size <= sizeof identity.key
-                ? ESP_OK : ESP_FAIL;
-        }
 
         esp_err_t open_dashboard()
         {
-            ESP_RETURN_ON_ERROR(load_identity(), tag, "Dashboard identity");
+            ESP_RETURN_ON_ERROR(load_identity(identity), tag, "Dashboard identity");
             httpd_ssl_config_t tls = HTTPD_SSL_CONFIG_DEFAULT();
             auto& config = tls.httpd;
             tls.servercert = identity.cert;
@@ -783,7 +746,7 @@ namespace robot_remote
         events = xEventGroupCreate();
         if (!events) return ESP_ERR_NO_MEM;
         changes = xQueueCreate(1, sizeof(NetworkChange));
-        if (!changes || xTaskCreatePinnedToCore(network_task, "wifi_manager", 8192, nullptr,
+        if (!changes || xTaskCreatePinnedToCore(network_task, "wifi_manager", 12288, nullptr,
                                                 2, nullptr, 0) != pdPASS)
         {
             if (changes) vQueueDelete(changes);

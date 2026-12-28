@@ -8,6 +8,11 @@ ESP-IDF 5.5.1 C++ firmware for the ESP32-S3 Elektor Mini-Wheelie. The robot bala
 > **Driving limits**
 > Automatic obstacle blocking is disabled. The motors do not shut down automatically after a fall. A sustained Forward or Reverse command can accelerate the robot until it falls. Use short presses in a clear area and keep the power switch accessible.
 
+## Install or update
+
+- **New 16 MB Mini-Wheelie** — Download `elektor-factory.bin` from [Releases](https://github.com/soda-3/elektor-robot/releases/latest) and follow the [first USB installation guide](FOTA.md#first-usb-installation). The merged image **erases Wi-Fi and calibration data**.
+- **Already running FOTA** — Use **STOP MOTORS → Firmware → Check for updates** on home Wi-Fi. The dashboard retrieves the signed update and preserves the device identity and calibration.
+
 ## Phone controls
 
 1. **Home Wi-Fi** — Join the same network as the robot. Open the HTTPS address shown on its LCD.
@@ -30,13 +35,9 @@ At startup the robot allows up to 20 seconds to join the saved home network and 
 
 ### Credentials and build
 
-The two 3 MiB app slots share the original NVS partition for Wi-Fi settings and calibration. See [Firmware updates](FOTA.md) before building or changing the partition table. The AP password is generated on first use. Wi-Fi credentials are stored unencrypted in flash. Keep the LCD QR code, flash dumps and firmware binaries private. A normal application flash preserves the stored calibration and credentials.
+The two 3 MiB app slots share the original NVS partition for Wi-Fi settings and calibration. See [Firmware updates](FOTA.md) before building or changing the partition table. The AP password is generated on first use. Wi-Fi credentials are stored unencrypted in flash. Keep the LCD QR code and device flash dumps private. A wireless update preserves these settings.
 
-Both network modes serve HTTPS with a self-signed certificate. The first USB build provisions a local OpenSSL certificate and key in the identity partition. Later builds reuse that stored identity. Save the first fingerprint because a fresh build may generate an unused pair. Before entering credentials, compare the browser certificate fingerprint with the one from the build you flashed.
-
-```bash
-openssl x509 -in build/esp-idf/robot_remote/robot_cert.pem -noout -fingerprint -sha256
-```
+Both network modes use a self-signed HTTPS certificate. On first dashboard startup, the robot generates a unique P-256 key and certificate in the separate identity partition. Existing robots reuse their saved pair. Compare the fingerprint shown by your browser with the `Dashboard certificate SHA-256` line in the USB serial log before entering credentials. A self-signed certificate can still trigger a browser trust warning.
 
 The browser renews a held command over WSS at `/drive`. If the connection closes or renewals lapse for 450 ms, the firmware requests neutral. Status polling and Wi-Fi settings use HTTPS separately. The project requires `CONFIG_HTTPD_WS_SUPPORT=y` in `sdkconfig`. Bluetooth and Dabble are outside this build.
 
@@ -221,7 +222,7 @@ The command trace shows the direction accepted by the controller. Compare it wit
 - Top-level `CMakeLists.txt`: firmware version defined through `PROJECT_VER`.
 - Git tag `v0.1.0`: the earlier startup-check and LCD-logging milestone.
 
-The configured firmware version remains `0.1.0`.
+Local builds default to `0.1.0`. Release builds use the Git tag without the leading `v`.
 
 Build output, downloaded managed components, and original firmware backups are excluded from Git. Keep the original firmware backup separately.
 

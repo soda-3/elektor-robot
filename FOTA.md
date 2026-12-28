@@ -2,40 +2,41 @@
 
 A stable Git tag such as `v0.2.0` starts the release workflow. A normal push to main does not publish firmware. The robot stays on its current version until you choose to install an update. Firmware checks are on demand to avoid competing with WSS and balancing for memory.
 
-## First installation
+## First USB installation
 
-These files replace the corresponding saved baseline files. Start on a clean branch from the tested firmware. Review the changes, especially if your local build differs from commit `da7de56`. Include the hidden `.github/workflows` directory. Keep your existing project CMakeLists.txt, sdkconfig, Wi-Fi storage files and control code.
+For a fresh Elektor Mini-Wheelie with an ESP32-S3 and 16 MB flash, use the [official release assets](https://github.com/soda-3/elektor-robot/releases/latest).
 
-1. On **dv1**, as your regular user in `~/projects/elektor-robot`, run the setup once.
+| Asset | Use |
+| --- | --- |
+| `elektor-factory.bin` | First USB installation at offset 0x0 |
+| `elektor.hdr` | Signed release metadata checked by the dashboard |
+| `elektor.ota` | Signed update for an existing robot |
 
-   ```bash
-   python3 tools/setup_ota.py
-   git diff --stat
-   git status --short
-   ```
+**Already using wireless updates?** Skip to [Install on home Wi-Fi](#install-on-home-wi-fi). Flashing the merged factory file overwrites the bootloader, partition table, calibration, Wi-Fi settings, both app slots and boot selection. It ends just before the identity partition. Use it only on a fresh board. Back up existing data before repurposing any device.
 
-   This changes the tracked sdkconfig in place and creates `components/robot_ota/release_public.pem`. Commit that **public** key. The private signing key lives at `~/.config/elektor/release.pem` outside Git. Securely back it up. Keep it off the robot and outside the container. A second build host only needs the committed public key and configured sdkconfig.
-
-2. In the ESP-IDF 5.5.1 container, build in a new directory. Save the fingerprint of this first local build. Do not use the release flag for USB provisioning.
-
-   ```bash
-   idf.py -B build/ota-usb reconfigure
-   idf.py -B build/ota-usb build
-   idf.py -B build/ota-usb partition-table
-   openssl x509 -in build/ota-usb/esp-idf/robot_remote/robot_cert.pem -noout -fingerprint -sha256
-   ```
-
-   Confirm NVS at 0x9000 with size 0x6000, PHY at 0xf000, app slots at 0x10000 and 0x310000, OTA data at 0x610000 and identity at 0x612000. Use this only for the 16 MB board with the original single-app layout. Back up the existing NVS privately before changing the layout. With serial monitor closed, for example, run `python -m esptool --chip esp32s3 -p /dev/ttyUSB0 read_flash 0x9000 0x6000 build/ota-usb/nvs-backup.bin`. Copy the backup outside the project to private storage.
-
-3. Secure the chassis with **both wheels raised**. Switch off the battery. USB alone can spin the motors. The initial USB boot uses normal automatic balancing. Use a full flash so the bootloader and table change together. Do not erase flash.
+1. Secure both wheels off the ground, switch off the battery and connect USB. USB alone can turn the wheels. Close other serial monitors.
+2. Download `elektor-factory.bin`. Compare its SHA-256 with the digest displayed on GitHub. This checks download integrity. The raw USB image does not carry the dashboard OTA signature.
+3. With Python and esptool 4.x installed, run these commands from the download folder. Replace the example serial port as needed.
 
    ```bash
-   idf.py -B build/ota-usb -p /dev/ttyUSB0 flash monitor
+   sha256sum elektor-factory.bin
+   python3 -m esptool --chip esp32s3 --port /dev/ttyUSB0 write_flash 0x0 elektor-factory.bin
+   python3 -m serial.tools.miniterm /dev/ttyUSB0 115200
    ```
 
-   Check the IMU offsets, motor settings and home Wi-Fi. Verify the dashboard certificate against the saved fingerprint. Select **STOP MOTORS** and check that Firmware shows the installed version. Never distribute a local USB binary or its build folder. It includes the initial HTTPS private key. The release build omits it and loads the existing device identity. The identity partition is unencrypted, like the existing NVS. Use a trusted LAN.
+4. Follow [startup and calibration](README.md#startup-and-calibration). When the dashboard first starts, the robot generates its own HTTPS identity. Compare the SHA-256 fingerprint in the serial log with your browser. After a reset the fingerprint should remain unchanged. The identity is stored unencrypted in flash. Protect physical access to the robot and any flash backups.
 
-## Publish the first release
+## Build from source
+
+The checked-in configuration and release verification key support local builds without the maintainer's private signing key. Use the [ESP-IDF 5.5.1 build instructions](README.md#build-flash-and-monitor). To produce the same merged layout after building, run the following from the project root.
+
+```bash
+(cd build && python -m esptool --chip esp32s3 merge_bin -o elektor-factory.bin @flash_args)
+```
+
+The merged file includes the bootloader, partition table, firmware and OTA initialization data. It contains blank padding between sections. No device key is generated during compilation. Existing robots retain their HTTPS key when updated through FOTA.
+
+## Publish a release
 
 Review the workflow and restrict who can push version tags or change release code. Anyone able to run modified workflows with signing credentials can authorize firmware. On a trusted development machine authenticated to the repository with GitHub CLI, add the repository Actions secret once. Never paste the private key in chat or commit it.
 
@@ -43,11 +44,11 @@ Review the workflow and restrict who can push version tags or change release cod
 gh secret set ELEKTOR_SIGNING_KEY --repo soda-3/elektor-robot < ~/.config/elektor/release.pem
 ```
 
-Commit and push the changes including sdkconfig, public key, tools and hidden workflow. After testing the USB baseline, tag that reviewed commit with a version above the installed version. If the dashboard shows 0.1.0, for example, use the following.
+For a new release, tag a reviewed commit with a version above the installed version. For example, after 0.2.1 use the following.
 
 ```bash
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.2.2
+git push origin v0.2.2
 ```
 
 The tag sets PROJECT_VER in the temporary CI checkout. The root CMakeLists.txt should still contain the original single-line `set(PROJECT_VER "0.1.0")` or an equivalent version line. The workflow checks the built version and project name before publishing. Use increasing stable versions with up to four digits per part. Do not reuse a tag. Local USB builds use the version in your local CMakeLists.txt.
