@@ -219,7 +219,7 @@ namespace robot_hardware
         {
             lv_obj_remove_style_all(dashboard);
             lv_obj_set_size(dashboard, robot_board::display_width, robot_board::display_height);
-            lv_obj_remove_flag(dashboard, LV_OBJ_FLAG_SCROLLABLE);
+            lv_obj_set_scrollable(dashboard, false);
             make_label(dashboard, 10, 10, 0x8ab4ff, "ELEKTOR ROBOT");
             make_label(dashboard, 10, 43, 0xaabaca, "Motor supply");
             voltage_label = make_label(dashboard, 10, 63, 0xffffff, "--");
@@ -231,7 +231,7 @@ namespace robot_hardware
             qr = lv_qrcode_create(dashboard);
             if (qr)
             {
-                lv_obj_add_flag(qr, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_hidden(qr, true);
                 lv_qrcode_set_size(qr, 132);
                 lv_qrcode_set_dark_color(qr, lv_color_black());
                 lv_qrcode_set_light_color(qr, lv_color_white());
@@ -263,12 +263,11 @@ namespace robot_hardware
                 "WIFI:T:WPA;S:Elektor-Robot;P:%s;;", code);
             qr_visible = lv_qrcode_update(qr, payload, length) == LV_RESULT_OK;
             std::snprintf(rendered_code, sizeof(rendered_code), "%s", code);
-            if (qr_visible) lv_obj_remove_flag(qr, LV_OBJ_FLAG_HIDDEN);
-            else lv_obj_add_flag(qr, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_hidden(qr, !qr_visible);
         }
         if (!ap && rendered_code[0])
         {
-            lv_obj_add_flag(qr, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_hidden(qr, true);
             rendered_code[0] = 0;
             qr_visible = false;
         }
@@ -306,7 +305,7 @@ namespace robot_hardware
         lv_timer_t* timer = log_queue ? lv_timer_create(update_logs, 50, nullptr) : nullptr;
         if (timer)
         {
-            if (dashboard) lv_obj_add_flag(dashboard, LV_OBJ_FLAG_HIDDEN);
+            if (dashboard) lv_obj_set_hidden(dashboard, true);
             dashboard_ready = false;
         }
         lvgl_port_unlock();

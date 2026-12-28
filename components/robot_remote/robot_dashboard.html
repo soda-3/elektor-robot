@@ -61,6 +61,18 @@ details [hidden]{display:none}
 </fieldset>
 <p id="result" role="status"></p>
 </details>
+<details>
+<summary>Firmware · <span id="installed">…</span></summary>
+<p>Use home Wi-Fi. Secure the robot with wheels raised and select STOP MOTORS. Keep power connected throughout.</p>
+<fieldset id="updates" disabled>
+<button id="latest">Check for updates</button>
+<div id="approve" hidden>
+<label>Code on the robot LCD<input id="pin" inputmode="numeric" maxlength="6" autocomplete="off"></label>
+<button id="install">Install and restart</button>
+</div>
+</fieldset>
+<p id="progress" role="status"></p>
+</details>
 <script>
 'use strict';
 let token = '';
@@ -81,6 +93,47 @@ const byId = id => document.getElementById(id);
 const settings = byId('settings');
 const result = byId('result');
 let busy = false;
+let homeNetwork = false;
+let candidate = null;
+const progress = byId('progress');
+async function firmware(action) {
+    if (busy || byId('updates').disabled) return;
+    const installing = action === 'install';
+    const pin = byId('pin').value;
+    if (installing && (!candidate || !/^\d{6}$/.test(pin))) {
+        progress.textContent = 'Enter the six digits on the LCD.';
+        return;
+    }
+    busy = true;
+    updateControls();
+    byId('approve').hidden = true;
+    byId('pin').value = '';
+    let reboot = false;
+    try {
+        progress.textContent = installing ? 'Installing… Keep power connected.' : 'Checking signed version…';
+        const headers = {'X-Robot-Token': token, 'X-Update': action};
+        if (installing) { headers['X-Approval'] = pin; headers['X-Version'] = candidate; }
+        const res = await fetch('/firmware', {method:'POST', headers, cache:'no-store'});
+        const text = await res.text();
+        if (!res.ok) throw new Error(text);
+        if (installing) {
+            reboot = true;
+            progress.textContent = text;
+        } else {
+            candidate = text;
+            progress.textContent = 'Signed firmware ' + text + ' available. Code expires in two minutes.';
+            byId('install').textContent = 'Install ' + text + ' and restart';
+            byId('approve').hidden = false;
+        }
+    } catch (e) {
+        progress.textContent = e.message + ' Check the LCD and reload to verify the installed version.';
+    } finally {
+        busy = reboot;
+        updateControls();
+    }
+}
+byId('latest').onclick = () => firmware('check');
+byId('install').onclick = () => firmware('install');
 
 function joinPacket(name, password) {
     const encoder = new TextEncoder();
@@ -143,6 +196,7 @@ function updateControls() {
         button.disabled = !canDrive(button.dataset.direction);
     }
     settings.disabled = busy || !snapshot?.stopped || snapshot.fault || !token;
+    byId('updates').disabled = settings.disabled || !homeNetwork;
     byId('notice').hidden = Boolean(snapshot?.stopped && !snapshot.fault);
     stop.disabled = !token || stopping || Boolean(snapshot?.stopped);
 }
@@ -368,6 +422,8 @@ async function initialise() {
         if (!response.ok) throw new Error('Cannot open control session');
         const home = response.headers.get('X-Robot-Network') === 'home';
         byId('mode').textContent = home ? 'Connected via home Wi-Fi' : 'Connected directly to Elektor-Robot';
+        homeNetwork = home;
+        byId('installed').textContent = response.headers.get('X-Firmware') || 'unknown';
         token = await response.text();
         message.textContent = '';
         maintainDrive();

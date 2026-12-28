@@ -30,9 +30,9 @@ At startup the robot allows up to 20 seconds to join the saved home network and 
 
 ### Credentials and build
 
-The single large app layout uses the default NVS partition for Wi-Fi settings and calibration. The AP password is generated on first use. Wi-Fi credentials are stored unencrypted in flash. Keep the LCD QR code, flash dumps and firmware binaries private. A normal application flash preserves the stored calibration and credentials.
+The two 3 MiB app slots share the original NVS partition for Wi-Fi settings and calibration. See [Firmware updates](FOTA.md) before building or changing the partition table. The AP password is generated on first use. Wi-Fi credentials are stored unencrypted in flash. Keep the LCD QR code, flash dumps and firmware binaries private. A normal application flash preserves the stored calibration and credentials.
 
-Both network modes serve HTTPS with a self-signed certificate. OpenSSL generates the certificate and private key in the build directory. A clean build can change the certificate. Before entering credentials, compare the browser certificate fingerprint with the one from the build you flashed.
+Both network modes serve HTTPS with a self-signed certificate. The first USB build provisions a local OpenSSL certificate and key in the identity partition. Later builds reuse that stored identity. Save the first fingerprint because a fresh build may generate an unused pair. Before entering credentials, compare the browser certificate fingerprint with the one from the build you flashed.
 
 ```bash
 openssl x509 -in build/esp-idf/robot_remote/robot_cert.pem -noout -fingerprint -sha256
@@ -94,6 +94,8 @@ Confirm the device on the Ubuntu host because serial device numbering can change
 The current Dev Container configuration requires `/dev/ttyUSB0` to exist before the container starts.
 
 ## Build, flash, and monitor
+
+First-time setup requires the signing public key, rollback bootloader and partition layout. Follow [FOTA.md](FOTA.md) before flashing.
 
 Run these commands in the Dev Container from `/workspaces/elektor-robot`. If ESP-IDF is inactive, run `source /opt/esp/idf/export.sh` first. The component manager resolves LVGL and its ESP-IDF port using `dependencies.lock`. The first build may require network access.
 

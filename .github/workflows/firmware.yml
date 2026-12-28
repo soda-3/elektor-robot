@@ -1,0 +1,54 @@
+name: Signed Elektor release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.5.1
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build application without the device TLS key
+        shell: bash
+        run: |
+          set -e
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]]
+          source /opt/esp/idf/export.sh
+          sed -i "s/^set(PROJECT_VER .*)$/set(PROJECT_VER \"${GITHUB_REF_NAME#v}\")/" CMakeLists.txt
+          idf.py -DROBOT_OTA_RELEASE=ON build
+          test ! -e build/esp-idf/robot_remote/robot_key.pem
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-application
+          path: build/elektor_robot.bin
+          if-no-files-found: error
+          retention-days: 1
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned-application
+          path: build
+      - name: Sign for this robot
+        env:
+          SIGNING_KEY: ${{ secrets.ELEKTOR_SIGNING_KEY }}
+        run: |
+          umask 077
+          k=$(mktemp)
+          trap 'rm -f "$k"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$k"
+          unset SIGNING_KEY
+          python3 tools/sign_ota.py "${GITHUB_REF_NAME#v}" "$k"
+      - name: Publish signed assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes elektor.hdr elektor.ota

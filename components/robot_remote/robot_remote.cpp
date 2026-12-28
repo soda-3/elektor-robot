@@ -26,11 +26,16 @@
 
 extern const char dashboard_html[] asm("_binary_robot_dashboard_html_start");
 
+#include "robot_ota.hpp"
+#include "esp_app_desc.h"
+#include "nvs.h"
+#ifndef ROBOT_RELEASE
 extern const uint8_t cert_start[] asm("_binary_robot_cert_pem_start");
 extern const uint8_t cert_end[] asm("_binary_robot_cert_pem_end");
 extern const uint8_t key_start[] asm("_binary_robot_key_pem_start");
 extern const uint8_t key_end[] asm("_binary_robot_key_pem_end");
 
+#endif
 namespace robot_remote
 {
     namespace
@@ -167,6 +172,7 @@ namespace robot_remote
             }
             session_token[32] = '\0';
             httpd_resp_set_hdr(request, "X-Robot-Network", home_mode ? "home" : "ap");
+            httpd_resp_set_hdr(request, "X-Firmware", esp_app_get_description()->version);
             return reply(request, "200 OK", session_token);
         }
 
@@ -665,18 +671,64 @@ namespace robot_remote
             vTaskDelete(nullptr);
         }
 
+        esp_err_t update_handler(httpd_req_t* req)
+        {
+            Status s{};
+            if (!authorised(req) || !home_mode || !station_active.load() || changing.load() ||
+                !read_status(s) || !s.stopped || s.running || s.fault) {
+                reply(req, "409 Conflict", "Use home Wi-Fi and STOP MOTORS first");
+                return ESP_FAIL;
+            }
+            return robot_ota::handle(req);
+        }
+
+        // Only a local USB build provisions the device key. Release binaries have no key.
+        struct Identity {
+            uint8_t cert[1024], key[512];
+            uint32_t cert_size, key_size;
+        };
+        static Identity identity{};
+        esp_err_t load_identity()
+        {
+            nvs_handle_t n;
+            esp_err_t err = nvs_open_from_partition("identity", "https", NVS_READWRITE, &n);
+            if (err != ESP_OK) return err;
+            size_t len = sizeof identity;
+            err = nvs_get_blob(n, "pair", &identity, &len);
+#ifndef ROBOT_RELEASE
+            if (err == ESP_ERR_NVS_NOT_FOUND) {
+                identity.cert_size = cert_end - cert_start;
+                identity.key_size = key_end - key_start;
+                if (identity.cert_size <= sizeof identity.cert && identity.key_size <= sizeof identity.key) {
+                    std::memcpy(identity.cert, cert_start, identity.cert_size);
+                    std::memcpy(identity.key, key_start, identity.key_size);
+                    err = nvs_set_blob(n, "pair", &identity, sizeof identity);
+                    if (err == ESP_OK) err = nvs_commit(n);
+                    len = sizeof identity;
+                }
+            }
+#endif
+            nvs_close(n);
+            if (err != ESP_OK) return err;
+            return len == sizeof identity && identity.cert_size && identity.key_size &&
+                identity.cert_size <= sizeof identity.cert && identity.key_size <= sizeof identity.key
+                ? ESP_OK : ESP_FAIL;
+        }
+
         esp_err_t open_dashboard()
         {
+            ESP_RETURN_ON_ERROR(load_identity(), tag, "Dashboard identity");
             httpd_ssl_config_t tls = HTTPD_SSL_CONFIG_DEFAULT();
             auto& config = tls.httpd;
-            tls.servercert = cert_start;
-            tls.servercert_len = cert_end - cert_start;
-            tls.prvtkey_pem = key_start;
-            tls.prvtkey_len = key_end - key_start;
+            tls.servercert = identity.cert;
+            tls.servercert_len = identity.cert_size;
+            tls.prvtkey_pem = identity.key;
+            tls.prvtkey_len = identity.key_size;
             tls.port_secure = 443;
             config.task_priority = 1;
             config.core_id = 0;
-            config.stack_size = 10240;
+            config.stack_size = 16384;
+            config.max_uri_handlers = 10;
             config.max_open_sockets = 3; // One drive socket plus dashboard HTTPS requests.
             config.lru_purge_enable = true;
             config.recv_wait_timeout = 1;
@@ -687,6 +739,8 @@ namespace robot_remote
                 {.uri = "/", .method = HTTP_GET, .handler = page_handler, .user_ctx = nullptr, .is_websocket = false,
                  .handle_ws_control_frames = false, .supported_subprotocol = nullptr},
                 {.uri = "/session", .method = HTTP_GET, .handler = session_handler, .user_ctx = nullptr, .is_websocket = false,
+                 .handle_ws_control_frames = false, .supported_subprotocol = nullptr},
+                {.uri = "/firmware", .method = HTTP_POST, .handler = update_handler, .user_ctx = nullptr, .is_websocket = false,
                  .handle_ws_control_frames = false, .supported_subprotocol = nullptr},
                 {.uri = "/poll", .method = HTTP_POST, .handler = poll_handler, .user_ctx = nullptr, .is_websocket = false,
                  .handle_ws_control_frames = false, .supported_subprotocol = nullptr},

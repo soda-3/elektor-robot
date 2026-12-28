@@ -1,4 +1,6 @@
 #include "robot_app.hpp"
+#include "robot_ota.hpp"
+#include <cstdio>
 #include "robot_telemetry.hpp"
 #include "robot_balance.hpp"
 #include "robot_motor_calibration.hpp"
@@ -256,6 +258,12 @@ namespace robot_app
                         default: state = status.forward_blocked ? "Balancing - forward blocked" : "Balancing";
                     }
                 }
+                char approval[32]{};
+                const unsigned code = robot_ota::code();
+                if (status.stopped && code) {
+                    std::snprintf(approval, sizeof approval, "Update code %06u", code);
+                    state = approval;
+                }
                 const auto network = robot_remote::network_status();
                 using robot_remote::NetworkMode;
                 const char* wifi = "Unavailable";
@@ -448,6 +456,11 @@ namespace robot_app
             return;
         }
 
+        robot_ota::Boot boot;
+        if (!boot.begin()) {
+            ESP_LOGE("robot_app", "Update storage unavailable. Motors disabled");
+            return;
+        }
         result = robot_hardware::init_display();
         if (result != ESP_OK)
             ESP_LOGW("robot_app", "Display unavailable (%s)", esp_err_to_name(result));
@@ -504,7 +517,8 @@ namespace robot_app
             return;
         }
 
-        const char mode = startup_selection(encoders_ready, robot_hardware::has_imu_offset_calibration());
+        if (boot.hold && (!encoders_ready || !robot_hardware::has_imu_offset_calibration())) return;
+        const char mode = boot.hold ? 0 : startup_selection(encoders_ready, robot_hardware::has_imu_offset_calibration());
         if (mode == 'M')
         {
             robot_hardware::show_status("Motor calibration", "Offline", 0.0f);
@@ -552,6 +566,19 @@ namespace robot_app
         else if (motor_calibration != ESP_ERR_NVS_NOT_FOUND)
             ESP_LOGW("robot_app", "Motor calibration unavailable (%s). Using Elektor defaults.",
                      esp_err_to_name(motor_calibration));
+        if (boot.hold) {
+            if (motor_calibration != ESP_OK && motor_calibration != ESP_ERR_NVS_NOT_FOUND) return;
+            robot_remote::Status off{};
+            off.stopped = true;
+            if (!boot.confirm()) return;
+            robot_remote::update_status(off);
+            static MonitorConfig stopped_monitor{voltage_ready, true};
+            robot_hardware::show_status("Update boot - reset", "Motors off", supply_voltage);
+            xTaskCreatePinnedToCore(monitor_status, "robot_status", 4096,
+                                    &stopped_monitor, tskIDLE_PRIORITY+1, nullptr, 0);
+            ESP_LOGI("robot_app", "Update boot checked. Motors off until reset");
+            return;
+        }
         if (!obstacle_protection_enabled)
             ESP_LOGW("robot_app", "TEST MODE: automatic forward blocking disabled");
         // The balance loop runs on CPU 1 in this firmware configuration.
