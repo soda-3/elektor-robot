@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     container: espressif/idf:v5.5.1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - name: Build application without the device TLS key
         shell: bash
         run: |
@@ -19,7 +19,7 @@ jobs:
           sed -i "s/^set(PROJECT_VER .*)$/set(PROJECT_VER \"${GITHUB_REF_NAME#v}\")/" CMakeLists.txt
           idf.py -DROBOT_OTA_RELEASE=ON build
           test ! -e build/esp-idf/robot_remote/robot_key.pem
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: unsigned-application
           path: build/elektor_robot.bin
@@ -31,10 +31,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: unsigned-application
           path: build
