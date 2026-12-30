@@ -836,6 +836,9 @@ namespace robot_remote
         const int64_t now = esp_timer_get_time();
         portENTER_CRITICAL(&shared_lock);
         latest_status = valid ? status : Status{};
+        // Invalidate held and queued directions atomically with the pause.
+        // A keepalive cannot restart a previous drive after recovery.
+        if (!latest_status.running) end_motion(true);
         status_us = now;
         status_valid = valid;
         portEXIT_CRITICAL(&shared_lock);

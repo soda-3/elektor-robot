@@ -393,6 +393,7 @@ async function poll() {
             if (!snapshot.fresh) state.textContent = 'Waiting for balance readings';
             else if (snapshot.fault) state.textContent = 'Motor stop error — cut power';
             else if (snapshot.stopped) state.textContent = 'Motors stopped — reset to resume';
+            else if (!snapshot.running) state.textContent = 'Motors off — hold upright to balance';
             else state.textContent = 'Balancing';
 
             const show = snapshot.fresh && snapshot.running;
